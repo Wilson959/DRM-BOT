@@ -4,15 +4,23 @@ import math
 import os
 import re
 import shutil
+import socket
 import subprocess
 import time
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from cbgram import Client, filters
-from cbgram.types import BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from cbgram.types import (
+    BotCommand,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 # ---------------- Config ----------------
 API_ID = int(os.environ["API_ID"])
@@ -26,14 +34,147 @@ OWNER_IDS = {
 COOKIE_DIR = Path(os.environ.get("COOKIE_DIR", "/app/cookies"))
 WORK_DIR = Path(os.environ.get("WORK_DIR", "/app/downloads"))
 RENDER_REGION = os.environ.get("RENDER_REGION", "singapore")
-MAX_PART_BYTES = int(os.environ.get("MAX_PART_BYTES", str(4 * 1024 * 1024 * 1024 - 50 * 1024 * 1024)))
+MAX_PART_BYTES = int(
+    os.environ.get("MAX_PART_BYTES", str(4 * 1024 * 1024 * 1024 - 50 * 1024 * 1024))
+)
+PROXY_COUNTRY = os.environ.get("PROXY_COUNTRY", "IN").upper()
+PROXY_TIMEOUT = float(os.environ.get("PROXY_TIMEOUT", "4.0"))
+MAX_PROXY_CHECKS = int(os.environ.get("MAX_PROXY_CHECKS", "60"))
 
 COOKIE_DIR.mkdir(parents=True, exist_ok=True)
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_COOKIE_PATH = COOKIE_DIR / "www.hotstar.com_cookies.txt"
-
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+
+# ---------------- India Proxy Pool ----------------
+class IndiaProxyPool:
+    def __init__(self, country: str = "IN") -> None:
+        self.country = country
+        self.live: List[str] = []
+        self.fail_counts: Dict[str, int] = {}
+        self.last_refresh: float = 0.0
+        self.ttl: float = 900.0  # 15 minutes
+
+    def _fetch_url(self, url: str, timeout: float = 10.0) -> str:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; Alien4KBot/1.0)"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="ignore")
+
+    def _normalize(self, raw: str, scheme: str) -> Optional[str]:
+        raw = raw.strip()
+        if not raw or ":" not in raw:
+            return None
+        if "://" in raw:
+            return raw
+        if scheme == "socks5":
+            scheme = "socks5h"
+        return f"{scheme}://{raw}"
+
+    def _scrape_candidates(self) -> List[str]:
+        candidates: List[str] = []
+        seen: set[str] = set()
+
+        def add(proxy: Optional[str]) -> None:
+            if proxy and proxy not in seen:
+                seen.add(proxy)
+                candidates.append(proxy)
+
+        # 1. ProxyScrape v4 (country=IN)
+        for proto in ("http", "socks5", "socks4"):
+            url = (
+                "https://api.proxyscrape.com/v4/free-proxy-list/get"
+                f"?request=display_proxies&protocol={proto}"
+                f"&country={self.country}&proxy_format=ipport&format=json&limit=2000"
+            )
+            try:
+                data = json.loads(self._fetch_url(url))
+                for entry in data.get("proxies", []):
+                    ip = entry.get("ip")
+                    port = entry.get("port")
+                    cc = str(entry.get("ip_data", {}).get("countryCode", self.country)).upper()
+                    if ip and port and cc == self.country:
+                        add(self._normalize(f"{ip}:{port}", proto))
+            except Exception:
+                pass
+
+        # 2. PubProxy (country=IN)
+        for proto in ("http", "socks5", "socks4"):
+            url = (
+                f"http://pubproxy.com/api/proxy?format=json&limit=5"
+                f"&country={self.country}&type={proto}"
+            )
+            try:
+                data = json.loads(self._fetch_url(url, timeout=8.0))
+                for entry in data.get("data", []):
+                    ip_port = entry.get("ipPort")
+                    cc = str(entry.get("country", "")).upper()
+                    if ip_port and (not cc or cc == self.country):
+                        add(self._normalize(ip_port, proto))
+            except Exception:
+                pass
+
+        # 3. monosans/proxy-list proxies.json (filtered by country=IN)
+        try:
+            url = "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json"
+            items = json.loads(self._fetch_url(url, timeout=12.0))
+            for item in items:
+                geo = item.get("geolocation") or {}
+                cc = str(geo.get("country", {}).get("iso_code", "")).upper()
+                if cc == self.country:
+                    proto = str(item.get("protocol", "http")).lower()
+                    host = item.get("host")
+                    port = item.get("port")
+                    if host and port:
+                        add(self._normalize(f"{host}:{port}", proto))
+        except Exception:
+            pass
+
+        return candidates
+
+    def _tcp_check(self, proxy_url: str, timeout: float = PROXY_TIMEOUT) -> bool:
+        try:
+            addr = proxy_url.split("://", 1)[1]
+            host, port_s = addr.rsplit(":", 1)
+            with socket.create_connection((host, int(port_s)), timeout=timeout):
+                return True
+        except Exception:
+            return False
+
+    def refresh(self, force: bool = False) -> int:
+        now = time.monotonic()
+        if not force and self.live and (now - self.last_refresh) < self.ttl:
+            return len(self.live)
+
+        candidates = self._scrape_candidates()
+        working: List[str] = []
+        for proxy in candidates[:MAX_PROXY_CHECKS]:
+            if self._tcp_check(proxy):
+                working.append(proxy)
+                if len(working) >= 15:
+                    break
+
+        self.live = working
+        self.fail_counts.clear()
+        self.last_refresh = now
+        return len(self.live)
+
+    def mark_failed(self, proxy: str) -> None:
+        self.fail_counts[proxy] = self.fail_counts.get(proxy, 0) + 1
+        if self.fail_counts[proxy] >= 2 and proxy in self.live:
+            self.live.remove(proxy)
+
+    def get_candidates(self, limit: int = 6) -> List[str]:
+        if not self.live or (time.monotonic() - self.last_refresh) > self.ttl:
+            self.refresh()
+        return list(self.live[:limit])
+
+
+PROXY_POOL = IndiaProxyPool(country=PROXY_COUNTRY)
 
 
 @dataclass
@@ -49,7 +190,7 @@ class RipSession:
     audios: List[dict] = field(default_factory=list)
     selected_video: Optional[str] = None
     selected_audios: List[str] = field(default_factory=list)
-    awaiting_cookie: bool = False
+    active_proxy: Optional[str] = None
 
 
 SESSIONS: Dict[str, RipSession] = {}
@@ -105,13 +246,17 @@ def find_cookie_for_url(url: str) -> Optional[Path]:
     return txt_files[0] if txt_files else None
 
 
-def probe_formats(url: str, cookie_path: Optional[Path]) -> tuple[str, List[dict], List[dict]]:
-    cmd = ["yt-dlp", "-J", "--no-warnings"]
+def _run_yt_dlp_probe(
+    url: str, cookie_path: Optional[Path], proxy: Optional[str]
+) -> Tuple[str, List[dict], List[dict]]:
+    cmd = ["yt-dlp", "-J", "--no-warnings", "--socket-timeout", "15", "--retries", "1"]
+    if proxy:
+        cmd += ["--proxy", proxy]
     if cookie_path:
         cmd += ["--cookies", str(cookie_path)]
     cmd.append(url)
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or "yt-dlp failed to inspect formats")
 
@@ -157,16 +302,36 @@ def probe_formats(url: str, cookie_path: Optional[Path]) -> tuple[str, List[dict
     return title, videos[:12], audios[:18]
 
 
+def probe_formats(
+    url: str, cookie_path: Optional[Path]
+) -> Tuple[str, List[dict], List[dict], Optional[str]]:
+    errors: List[str] = []
+    proxies = PROXY_POOL.get_candidates(limit=6)
+    if not proxies:
+        PROXY_POOL.refresh(force=True)
+        proxies = PROXY_POOL.get_candidates(limit=6)
+
+    for proxy in proxies:
+        try:
+            title, videos, audios = _run_yt_dlp_probe(url, cookie_path, proxy)
+            return title, videos, audios, proxy
+        except Exception as exc:
+            PROXY_POOL.mark_failed(proxy)
+            errors.append(f"{proxy} -> {str(exc)[:120]}")
+
+    raise RuntimeError(
+        "All India proxies failed.\n" + ("\n".join(errors[-3:]) if errors else "No live IN proxies found.")
+    )
+
+
 def build_selector_keyboard(session: RipSession) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
 
-    # Video Track buttons: shows ID + Quality
     for v in session.videos[:6]:
         mark = "✅ " if session.selected_video == v["id"] else ""
         text = f"{mark}🎬 {v['label']} ({v['codec']}) | ID: {v['id'][:18]}"
         rows.append([InlineKeyboardButton(text[:64], callback_data=f"vid|{session.job_id}|{v['id']}")])
 
-    # Audio Track buttons: shows ID + Language/Codec
     for a in session.audios[:10]:
         picked = a["id"] in session.selected_audios
         mark = "🔊 " if picked else "🎧 "
@@ -235,6 +400,7 @@ async def register_bot_commands() -> None:
     commands = [
         BotCommand("start", "Open Alien4K control panel"),
         BotCommand("rip", "Inspect tracks & rip URL: /rip <url>"),
+        BotCommand("proxies", "Refresh & show live India (IN) proxies"),
         BotCommand("cookie", "Upload cookies.txt to VPS cookie folder"),
         BotCommand("ping", "Check Singapore region & network ping"),
         BotCommand("help", "Show usage instructions"),
@@ -253,9 +419,10 @@ async def cmd_start(client: Client, message: Message) -> None:
     text = (
         f"⚡ **Alien4K Core API Ripper**\n"
         f"🌐 Region: `{RENDER_REGION}` | Ping: `{ping_val}`\n"
+        f"🇮🇳 Proxy Pool: `{PROXY_COUNTRY}` ({len(PROXY_POOL.live)} live)\n"
         f"🍪 Cookies: `{COOKIE_DIR}`\n\n"
         f"Send `/rip <url>` to pick Video & Audio tracks via buttons,\n"
-        f"or send `/cookie` then upload your `cookies.txt` file."
+        f"`/proxies` to refresh India proxies, or `/cookie` to upload `cookies.txt`."
     )
     kb = InlineKeyboardMarkup(
         [
@@ -264,6 +431,18 @@ async def cmd_start(client: Client, message: Message) -> None:
         ]
     )
     await message.reply_text(text, reply_markup=kb)
+
+
+@app.on_message(filters.command("proxies") & filters.private)
+async def cmd_proxies(client: Client, message: Message) -> None:
+    if not is_authorized(message.from_user.id if message.from_user else None):
+        return
+    status = await message.reply_text(f"⠋ Refreshing `{PROXY_COUNTRY}` proxy pool...")
+    count = await asyncio.to_thread(PROXY_POOL.refresh, True)
+    preview = "\n".join(f"• `{p}`" for p in PROXY_POOL.live[:8]) or "_None responded to TCP check_"
+    await status.edit_text(
+        f"🇮🇳 **Live {PROXY_COUNTRY} Proxies:** `{count}`\n{preview}"
+    )
 
 
 @app.on_message(filters.command("ping") & filters.private)
@@ -322,13 +501,16 @@ async def cmd_rip(client: Client, message: Message) -> None:
     url = parts[1].strip()
     cookie_path = find_cookie_for_url(url)
     status = await message.reply_text(
-        f"⠋ Inspecting tracks...\n🍪 Cookie: `{cookie_path.name if cookie_path else 'none'}`"
+        f"⠋ Inspecting tracks via `{PROXY_COUNTRY}` proxy...\n"
+        f"🍪 Cookie: `{cookie_path.name if cookie_path else 'none'}`"
     )
 
     try:
-        title, videos, audios = await asyncio.to_thread(probe_formats, url, cookie_path)
+        title, videos, audios, active_proxy = await asyncio.to_thread(
+            probe_formats, url, cookie_path
+        )
     except Exception as exc:
-        await status.edit_text(f"❌ Format probe failed: `{exc}`")
+        await status.edit_text(f"❌ Format probe failed:\n`{exc}`")
         return
 
     if not videos:
@@ -345,11 +527,13 @@ async def cmd_rip(client: Client, message: Message) -> None:
         audios=audios,
         selected_video=videos[0]["id"],
         selected_audios=[audios[0]["id"]] if audios else [],
+        active_proxy=active_proxy,
     )
     SESSIONS[job_id] = session
 
     summary = (
         f"🎬 **{session.title}** (`{session.year}`)\n"
+        f"🇮🇳 Proxy: `{active_proxy}`\n"
         f"• Video Track ID: `{session.selected_video}`\n"
         f"• Audio Track ID(s): `{', '.join(session.selected_audios) or 'bestaudio'}`\n"
         f"Choose your Video Quality & Audio Track(s):"
@@ -411,14 +595,19 @@ async def run_rip_and_upload(msg: Message, session: RipSession) -> None:
     else:
         selector += "+ba"
 
-    out_template = str(job_dir / f"{session.title}.{session.year}.1080p.{session.source}.H264-{session.tag}.%(ext)s")
+    out_template = str(
+        job_dir / f"{session.title}.{session.year}.1080p.{session.source}.H264-{session.tag}.%(ext)s"
+    )
     cmd = [
         "yt-dlp",
         "-f", selector,
         "--merge-output-format", "mkv",
         "--newline",
+        "--socket-timeout", "20",
         "-o", out_template,
     ]
+    if session.active_proxy:
+        cmd += ["--proxy", session.active_proxy]
     if cookie_path:
         cmd += ["--cookies", str(cookie_path)]
     cmd.append(session.url)
@@ -451,6 +640,7 @@ async def run_rip_and_upload(msg: Message, session: RipSession) -> None:
             frame_idx += 1
             await msg.edit_text(
                 f"{spin} **Downloading** `{session.title}`\n"
+                f"🇮🇳 Proxy: `{session.active_proxy or 'direct'}`\n"
                 f"`{progress_bar(pct)}` **{pct:.1f}%**\n"
                 f"⚡ Speed: `{speed}` | Elapsed: `{int(now - start_t)}s`"
             )
@@ -458,6 +648,8 @@ async def run_rip_and_upload(msg: Message, session: RipSession) -> None:
 
     rc = await proc.wait()
     if rc != 0:
+        if session.active_proxy:
+            PROXY_POOL.mark_failed(session.active_proxy)
         shutil.rmtree(job_dir, ignore_errors=True)
         await msg.edit_text("❌ Download failed.")
         return
@@ -509,7 +701,11 @@ async def main() -> None:
     await app.start()
     await register_bot_commands()
     ping_val = await measure_ping_ms()
-    print(f"Alien4K bot running | region={RENDER_REGION} | ping={ping_val}")
+    live_count = await asyncio.to_thread(PROXY_POOL.refresh, True)
+    print(
+        f"Alien4K bot running | region={RENDER_REGION} | ping={ping_val} | "
+        f"{PROXY_COUNTRY}_proxies={live_count}"
+    )
     await asyncio.Event().wait()
 
 
