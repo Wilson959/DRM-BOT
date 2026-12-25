@@ -1,0 +1,4 @@
+cbgram==3.1.9
+cbcrypto==0.6.1
+yt-dlp>=2026.01.01
+aiofiles>=24.1.0
