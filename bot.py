@@ -1,4 +1,7 @@
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -9,6 +12,7 @@ import subprocess
 import time
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -39,9 +43,12 @@ MAX_PART_BYTES = int(
     os.environ.get("MAX_PART_BYTES", str(4 * 1024 * 1024 * 1024 - 50 * 1024 * 1024))
 )
 PROXY_COUNTRY = os.environ.get("PROXY_COUNTRY", "IN").upper()
-PROXY_TIMEOUT = float(os.environ.get("PROXY_TIMEOUT", "4.0"))
-MAX_PROXY_CHECKS = int(os.environ.get("MAX_PROXY_CHECKS", "120"))
+PROXY_TIMEOUT = float(os.environ.get("PROXY_TIMEOUT", "3.5"))
+MAX_PROXY_CHECKS = int(os.environ.get("MAX_PROXY_CHECKS", "180"))
 ALLOW_DIRECT_FALLBACK = os.environ.get("ALLOW_DIRECT_FALLBACK", "1") == "1"
+HOTSTAR_HMAC_KEY = os.environ.get(
+    "HOTSTAR_HMAC_KEY", "05fc1a01cac94bc412fc53120775f9ee"
+)
 
 COOKIE_DIR.mkdir(parents=True, exist_ok=True)
 WORK_DIR.mkdir(parents=True, exist_ok=True)
@@ -50,9 +57,21 @@ DEFAULT_COOKIE_PATH = COOKIE_DIR / "www.hotstar.com_cookies.txt"
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
 
+def generate_hotstar_auth(acl: str = "/*", ttl: int = 12000) -> str:
+    st = int(time.time())
+    exp = st + ttl
+    payload = f"st={st}~exp={exp}~acl={acl}"
+    sig = hmac.new(
+        bytes.fromhex(HOTSTAR_HMAC_KEY), payload.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return f"{payload}~hmac={sig}"
+
+
 # ---------------- Render Health Server ----------------
 async def start_health_server() -> asyncio.AbstractServer:
-    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def handle_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
         try:
             await reader.read(1024)
             body = json.dumps(
@@ -60,6 +79,7 @@ async def start_health_server() -> asyncio.AbstractServer:
                     "status": "ok",
                     "region": RENDER_REGION,
                     "live_proxies": len(PROXY_POOL.live),
+                    "quarantined": len(PROXY_POOL.quarantine),
                 }
             ).encode()
             headers = (
@@ -79,15 +99,15 @@ async def start_health_server() -> asyncio.AbstractServer:
             except Exception:
                 pass
 
-    server = await asyncio.start_server(handle_client, "0.0.0.0", PORT)
-    return server
+    return await asyncio.start_server(handle_client, "0.0.0.0", PORT)
 
 
-# ---------------- India Proxy Pool ----------------
+# ---------------- India Proxy Pool (with MITM/Timeout Quarantine) ----------------
 class IndiaProxyPool:
     def __init__(self, country: str = "IN") -> None:
         self.country = country
         self.live: List[str] = []
+        self.quarantine: set[str] = set()
         self.fail_counts: Dict[str, int] = {}
         self.last_refresh: float = 0.0
         self.ttl: float = 900.0
@@ -115,12 +135,12 @@ class IndiaProxyPool:
         seen: set[str] = set()
 
         def add(proxy: Optional[str]) -> None:
-            if proxy and proxy not in seen:
+            if proxy and proxy not in seen and proxy not in self.quarantine:
                 seen.add(proxy)
                 candidates.append(proxy)
 
-        # 1. ProxyScrape v4 (country=IN)
-        for proto in ("http", "socks5", "socks4"):
+        # 1. ProxyScrape v4 (prefer HTTP first for yt-dlp stability)
+        for proto in ("http", "socks4", "socks5"):
             url = (
                 "https://api.proxyscrape.com/v4/free-proxy-list/get"
                 f"?request=display_proxies&protocol={proto}"
@@ -131,14 +151,16 @@ class IndiaProxyPool:
                 for entry in data.get("proxies", []):
                     ip = entry.get("ip")
                     port = entry.get("port")
-                    cc = str(entry.get("ip_data", {}).get("countryCode", self.country)).upper()
+                    cc = str(
+                        entry.get("ip_data", {}).get("countryCode", self.country)
+                    ).upper()
                     if ip and port and cc == self.country:
                         add(self._normalize(f"{ip}:{port}", proto))
             except Exception:
                 pass
 
-        # 2. PubProxy (country=IN)
-        for proto in ("http", "socks5", "socks4"):
+        # 2. PubProxy
+        for proto in ("http", "socks4", "socks5"):
             url = (
                 f"http://pubproxy.com/api/proxy?format=json&limit=5"
                 f"&country={self.country}&type={proto}"
@@ -153,7 +175,7 @@ class IndiaProxyPool:
             except Exception:
                 pass
 
-        # 3. monosans/proxy-list proxies.json (filtered by country=IN)
+        # 3. monosans/proxy-list proxies.json
         try:
             url = "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json"
             items = json.loads(self._fetch_url(url, timeout=12.0))
@@ -171,53 +193,81 @@ class IndiaProxyPool:
 
         return candidates
 
-    def _tcp_and_http_check(self, proxy_url: str, timeout: float = PROXY_TIMEOUT) -> bool:
+    def _verify_proxy(self, proxy_url: str) -> Optional[str]:
+        if proxy_url in self.quarantine:
+            return None
         try:
             scheme, addr = proxy_url.split("://", 1)
             host, port_s = addr.rsplit(":", 1)
-            with socket.create_connection((host, int(port_s)), timeout=timeout):
+            with socket.create_connection((host, int(port_s)), timeout=PROXY_TIMEOUT):
                 pass
             if scheme.startswith("http"):
-                proxy_handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
-                opener = urllib.request.build_opener(proxy_handler)
-                req = urllib.request.Request(
-                    "https://api.ipify.org?format=json",
-                    headers={"User-Agent": "Mozilla/5.0"},
+                handler = urllib.request.ProxyHandler(
+                    {"http": proxy_url, "https": proxy_url}
                 )
-                with opener.open(req, timeout=timeout) as resp:
-                    payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                    return bool(payload.get("ip"))
-            return True
-        except Exception:
-            return False
+                opener = urllib.request.build_opener(handler)
+                req = urllib.request.Request(
+                    "https://www.hotstar.com/in",
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                        "hotstarauth": generate_hotstar_auth(),
+                    },
+                )
+                with opener.open(req, timeout=PROXY_TIMEOUT) as resp:
+                    if resp.status in (200, 301, 302, 403, 404):
+                        return proxy_url
+                return None
+            return proxy_url
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "certificate_verify_failed" in msg or "self-signed" in msg or "ssl" in msg:
+                self.quarantine.add(proxy_url)
+            return None
 
     def refresh(self, force: bool = False) -> int:
         now = time.monotonic()
         if not force and self.live and (now - self.last_refresh) < self.ttl:
             return len(self.live)
 
-        candidates = self._scrape_candidates()
+        candidates = self._scrape_candidates()[:MAX_PROXY_CHECKS]
         working: List[str] = []
-        for proxy in candidates[:MAX_PROXY_CHECKS]:
-            if self._tcp_and_http_check(proxy):
-                working.append(proxy)
-                if len(working) >= 15:
-                    break
 
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            futures = [pool.submit(self._verify_proxy, p) for p in candidates]
+            for fut in as_completed(futures):
+                res = fut.result()
+                if res:
+                    working.append(res)
+                    if len(working) >= 15:
+                        break
+
+        # Prefer HTTP proxies ahead of SOCKS for fewer yt-dlp transport bugs
+        working.sort(key=lambda p: (0 if p.startswith("http://") else 1, p))
         self.live = working
         self.fail_counts.clear()
         self.last_refresh = now
         return len(self.live)
 
-    def mark_failed(self, proxy: str) -> None:
+    def mark_failed(self, proxy: str, error_text: str = "") -> None:
+        low = error_text.lower()
+        if (
+            "certificate_verify_failed" in low
+            or "self-signed" in low
+            or "ssl" in low
+        ):
+            self.quarantine.add(proxy)
+            if proxy in self.live:
+                self.live.remove(proxy)
+            return
+
         self.fail_counts[proxy] = self.fail_counts.get(proxy, 0) + 1
         if self.fail_counts[proxy] >= 1 and proxy in self.live:
             self.live.remove(proxy)
 
-    def get_candidates(self, limit: int = 10) -> List[str]:
+    def get_candidates(self, limit: int = 8) -> List[str]:
         if not self.live or (time.monotonic() - self.last_refresh) > self.ttl:
             self.refresh()
-        return list(self.live[:limit])
+        return [p for p in self.live[:limit] if p not in self.quarantine]
 
 
 PROXY_POOL = IndiaProxyPool(country=PROXY_COUNTRY)
@@ -292,6 +342,27 @@ def find_cookie_for_url(url: str) -> Optional[Path]:
     return txt_files[0] if txt_files else None
 
 
+def inspect_cookie_session(cookie_path: Optional[Path]) -> dict:
+    info = {"has_file": bool(cookie_path), "has_session_token": False, "exp": None}
+    if not cookie_path or not cookie_path.exists():
+        return info
+    text = cookie_path.read_text(encoding="utf-8", errors="ignore")
+    m = re.search(r"\bsessionUserUP\s+([^\s]+)", text)
+    if m:
+        info["has_session_token"] = True
+        token = m.group(1)
+        parts = token.split(".")
+        if len(parts) >= 2:
+            try:
+                payload = json.loads(
+                    base64.b64decode(parts[1] + "===").decode("utf-8", errors="ignore")
+                )
+                info["exp"] = payload.get("exp")
+            except Exception:
+                pass
+    return info
+
+
 def _run_yt_dlp_probe(
     url: str, cookie_path: Optional[Path], proxy: Optional[str]
 ) -> Tuple[str, List[dict], List[dict]]:
@@ -300,11 +371,15 @@ def _run_yt_dlp_probe(
         "-J",
         "--no-warnings",
         "--socket-timeout",
-        "15",
+        "12",
         "--retries",
         "1",
-        "--extractor-args",
-        "generic:impersonate",
+        "--add-header",
+        f"hotstarauth:{generate_hotstar_auth()}",
+        "--add-header",
+        "X-Country-Code:in",
+        "--add-header",
+        "x-platform-code:PCTV",
     ]
     if proxy:
         cmd += ["--proxy", proxy]
@@ -312,7 +387,7 @@ def _run_yt_dlp_probe(
         cmd += ["--cookies", str(cookie_path)]
     cmd.append(url)
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
     raw_out = (proc.stdout or "").strip()
     raw_err = (proc.stderr or "").strip()
 
@@ -320,7 +395,9 @@ def _run_yt_dlp_probe(
         raise RuntimeError(raw_err or "yt-dlp failed to inspect formats")
 
     if not raw_out.startswith("{"):
-        raise RuntimeError(f"Non-JSON response from extractor: {raw_out[:140] or raw_err[:140]}")
+        raise RuntimeError(
+            f"Non-JSON response: {raw_out[:120] or raw_err[:120]}"
+        )
 
     data = json.loads(raw_out)
     title = data.get("title") or "I.M.Game"
@@ -360,7 +437,6 @@ def _run_yt_dlp_probe(
             )
 
     videos.sort(key=lambda x: (x["height"], x["tbr"]), reverse=True)
-    # Prioritize Telugu (te/tel) first, then bitrate
     audios.sort(
         key=lambda x: (
             0 if x["lang"].startswith(("te", "tel")) else 1,
@@ -375,29 +451,39 @@ def probe_formats(
     url: str, cookie_path: Optional[Path]
 ) -> Tuple[str, List[dict], List[dict], Optional[str]]:
     errors: List[str] = []
-    proxies = PROXY_POOL.get_candidates(limit=10)
+    proxies = PROXY_POOL.get_candidates(limit=8)
     if not proxies:
         PROXY_POOL.refresh(force=True)
-        proxies = PROXY_POOL.get_candidates(limit=10)
+        proxies = PROXY_POOL.get_candidates(limit=8)
 
     for proxy in proxies:
         try:
             title, videos, audios = _run_yt_dlp_probe(url, cookie_path, proxy)
             return title, videos, audios, proxy
         except Exception as exc:
-            PROXY_POOL.mark_failed(proxy)
-            errors.append(f"{proxy} -> {str(exc)[:140]}")
+            err_msg = str(exc)
+            PROXY_POOL.mark_failed(proxy, err_msg)
+            errors.append(f"{proxy} -> {err_msg[:120]}")
 
     if ALLOW_DIRECT_FALLBACK:
         try:
             title, videos, audios = _run_yt_dlp_probe(url, cookie_path, None)
             return title, videos, audios, "direct"
         except Exception as exc:
-            errors.append(f"direct -> {str(exc)[:140]}")
+            errors.append(f"direct -> {str(exc)[:120]}")
+
+    cookie_info = inspect_cookie_session(cookie_path)
+    cookie_hint = ""
+    if "hotstar.com" in url.lower() and not cookie_info["has_session_token"]:
+        cookie_hint = (
+            "\nTip: Hotstar cookie lacks `sessionUserUP` or expired; upload a fresh "
+            "`www.hotstar.com_cookies.txt` via `/cookie`."
+        )
 
     raise RuntimeError(
-        "All India proxies failed JSON probe.\n"
-        + ("\n".join(errors[-4:]) if errors else "No live IN proxies found.")
+        "All probes failed.\n"
+        + "\n".join(errors[-4:])
+        + cookie_hint
     )
 
 
@@ -407,14 +493,18 @@ def build_selector_keyboard(session: RipSession) -> InlineKeyboardMarkup:
     for idx, v in enumerate(session.videos[:6]):
         mark = "✅ " if session.selected_video == v["id"] else ""
         text = f"{mark}🎬 {v['label']} ({v['codec']}) | ID: {v['id'][:18]}"
-        rows.append([InlineKeyboardButton(text[:64], callback_data=f"vid|{session.job_id}|{idx}")])
+        rows.append(
+            [InlineKeyboardButton(text[:64], callback_data=f"vid|{session.job_id}|{idx}")]
+        )
 
     for idx, a in enumerate(session.audios[:10]):
         picked = a["id"] in session.selected_audios
         te_badge = "🇮🇳 " if a["lang"].startswith(("te", "tel")) else ""
         mark = "🔊 " if picked else "🎧 "
         text = f"{mark}{te_badge}[{a['lang']}] {a['codec']} | ID: {a['id'][:18]}"
-        rows.append([InlineKeyboardButton(text[:64], callback_data=f"aud|{session.job_id}|{idx}")])
+        rows.append(
+            [InlineKeyboardButton(text[:64], callback_data=f"aud|{session.job_id}|{idx}")]
+        )
 
     rows.append(
         [
@@ -497,7 +587,8 @@ async def cmd_start(client: Client, message: Message) -> None:
     text = (
         f"⚡ **Alien4K Core API Ripper**\n"
         f"🌐 Region: `{RENDER_REGION}` | Ping: `{ping_val}` | Port: `{PORT}`\n"
-        f"🇮🇳 Proxy Pool: `{PROXY_COUNTRY}` ({len(PROXY_POOL.live)} verified)\n"
+        f"🇮🇳 Proxy Pool: `{PROXY_COUNTRY}` ({len(PROXY_POOL.live)} live, "
+        f"{len(PROXY_POOL.quarantine)} quarantined)\n"
         f"🍪 Cookies: `{COOKIE_DIR}`\n\n"
         f"Send `/rip <url>` to pick Video & Audio tracks via buttons,\n"
         f"`/proxies` to refresh India proxies, or `/cookie` to upload `cookies.txt`."
@@ -515,11 +606,12 @@ async def cmd_start(client: Client, message: Message) -> None:
 async def cmd_proxies(client: Client, message: Message) -> None:
     if not is_authorized(message.from_user.id if message.from_user else None):
         return
-    status = await message.reply_text(f"⠋ Verifying `{PROXY_COUNTRY}` HTTP/SOCKS proxies...")
+    status = await message.reply_text(f"⠋ Verifying `{PROXY_COUNTRY}` proxies...")
     count = await asyncio.to_thread(PROXY_POOL.refresh, True)
-    preview = "\n".join(f"• `{p}`" for p in PROXY_POOL.live[:8]) or "_None passed HTTP check_"
+    preview = "\n".join(f"• `{p}`" for p in PROXY_POOL.live[:8]) or "_None passed check_"
     await status.edit_text(
-        f"🇮🇳 **Verified {PROXY_COUNTRY} Proxies:** `{count}`\n{preview}"
+        f"🇮🇳 **Live {PROXY_COUNTRY} Proxies:** `{count}` "
+        f"(Quarantined: `{len(PROXY_POOL.quarantine)}`)\n{preview}"
     )
 
 
@@ -564,7 +656,12 @@ async def handle_cookie_upload(client: Client, message: Message) -> None:
 
     await message.download(file_name=str(dest))
     AWAITING_COOKIE_USERS.discard(uid)
-    await message.reply_text(f"✅ Cookie saved to `{dest}` ({human_size(dest.stat().st_size)}).")
+    info = inspect_cookie_session(dest)
+    tok_status = "present" if info["has_session_token"] else "missing"
+    await message.reply_text(
+        f"✅ Cookie saved to `{dest}` ({human_size(dest.stat().st_size)})\n"
+        f"• `sessionUserUP`: `{tok_status}`"
+    )
 
 
 @app.on_message(filters.command("rip") & filters.private)
@@ -605,7 +702,9 @@ async def cmd_rip(client: Client, message: Message) -> None:
         videos=videos,
         audios=audios,
         selected_video=videos[0]["id"],
-        selected_audios=te_audios[:1] if te_audios else (audios[:1] and [audios[0]["id"]] or []),
+        selected_audios=te_audios[:1]
+        if te_audios
+        else ([audios[0]["id"]] if audios else []),
         active_proxy=active_proxy,
     )
     SESSIONS[job_id] = session
@@ -626,7 +725,9 @@ async def handle_callbacks(client: Client, query: CallbackQuery) -> None:
     if data == "ask_cookie":
         AWAITING_COOKIE_USERS.add(query.from_user.id)
         await query.answer("Send cookies.txt next")
-        await query.message.reply_text(f"🍪 Upload your cookie `.txt` file to save in `{COOKIE_DIR}`.")
+        await query.message.reply_text(
+            f"🍪 Upload your cookie `.txt` file to save in `{COOKIE_DIR}`."
+        )
         return
     if data == "do_ping":
         p = await measure_ping_ms()
@@ -648,7 +749,9 @@ async def handle_callbacks(client: Client, query: CallbackQuery) -> None:
         if idx < len(session.videos):
             session.selected_video = session.videos[idx]["id"]
             await query.answer(f"Video: {session.videos[idx]['label']}")
-            await query.message.edit_reply_markup(reply_markup=build_selector_keyboard(session))
+            await query.message.edit_reply_markup(
+                reply_markup=build_selector_keyboard(session)
+            )
     elif action == "aud" and len(parts) == 3 and parts[2].isdigit():
         idx = int(parts[2])
         if idx < len(session.audios):
@@ -658,7 +761,9 @@ async def handle_callbacks(client: Client, query: CallbackQuery) -> None:
             else:
                 session.selected_audios.append(aid)
             await query.answer(f"Audio: {session.audios[idx]['lang']}")
-            await query.message.edit_reply_markup(reply_markup=build_selector_keyboard(session))
+            await query.message.edit_reply_markup(
+                reply_markup=build_selector_keyboard(session)
+            )
     elif action == "cancel":
         SESSIONS.pop(job_id, None)
         await query.message.edit_text("🛑 Cancelled.")
@@ -679,7 +784,8 @@ async def run_rip_and_upload(msg: Message, session: RipSession) -> None:
         selector += "+ba"
 
     out_template = str(
-        job_dir / f"{session.title}.{session.year}.1080p.{session.source}.H264-{session.tag}.%(ext)s"
+        job_dir
+        / f"{session.title}.{session.year}.1080p.{session.source}.H264-{session.tag}.%(ext)s"
     )
     cmd = [
         "yt-dlp",
@@ -687,6 +793,7 @@ async def run_rip_and_upload(msg: Message, session: RipSession) -> None:
         "--merge-output-format", "mkv",
         "--newline",
         "--socket-timeout", "20",
+        "--add-header", f"hotstarauth:{generate_hotstar_auth()}",
         "-o", out_template,
     ]
     if session.active_proxy and session.active_proxy != "direct":
@@ -777,7 +884,9 @@ async def run_rip_and_upload(msg: Message, session: RipSession) -> None:
 
     shutil.rmtree(job_dir, ignore_errors=True)
     SESSIONS.pop(session.job_id, None)
-    await msg.edit_text(f"✅ Completed & uploaded `{session.title}` in **{len(parts)}** part(s).")
+    await msg.edit_text(
+        f"✅ Completed & uploaded `{session.title}` in **{len(parts)}** part(s)."
+    )
 
 
 async def main() -> None:
