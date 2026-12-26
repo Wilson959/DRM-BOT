@@ -96,10 +96,18 @@ PROXY_TIMEOUT = float(os.environ.get("PROXY_TIMEOUT", "3.5"))
 MAX_PROXY_CHECKS = int(os.environ.get("MAX_PROXY_CHECKS", "180"))
 ARIA2_CONNS = int(os.environ.get("ARIA2_CONNS", "16"))
 SESSION_TTL_SEC = int(os.environ.get("SESSION_TTL_SEC", str(7 * 24 * 3600)))
+CONTAINER_EXT = os.environ.get("OUTPUT_CONTAINER", "mkv").lower()
+if CONTAINER_EXT not in ("mkv", "mp4"):
+    CONTAINER_EXT = "mkv"
+EMBED_SUBS = os.environ.get("EMBED_SUBS", "1") == "1"
+SUB_LANGS = os.environ.get("SUB_LANGS", "te,en,hi,ta")
+YTDLP_JS_RUNTIME = os.environ.get("YTDLP_JS_RUNTIME", "deno").strip()
+YTDLP_REMOTE_COMPONENTS = os.environ.get("YTDLP_REMOTE_COMPONENTS", "ejs:npm").strip()
 
 COOKIE_DIR.mkdir(parents=True, exist_ok=True)
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_COOKIE_PATH = COOKIE_DIR / "www.hotstar.com_cookies.txt"
+YOUTUBE_COOKIE_PATH = COOKIE_DIR / "youtube.com_cookies.txt"
 DB_PATH = WORK_DIR / "sessions.db"
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
@@ -232,7 +240,7 @@ class MetadataProxyPool:
 
     def _fetch_url(self, url: str, timeout: float = 10.0) -> str:
         req = urllib.request.Request(
-            url, headers={"User-Agent": "Mozilla/5.0 (compatible; Alien4KBot/2.2)"}
+            url, headers={"User-Agent": "Mozilla/5.0 (compatible; Alien4KBot/2.3)"}
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="ignore")
@@ -429,12 +437,36 @@ def progress_bar(pct: float, width: int = 12) -> str:
     return "▰" * filled + "▱" * (width - filled)
 
 
+def warm_binaries() -> Dict[str, Optional[str]]:
+    bins = ["yt-dlp", "aria2c", "ffmpeg", "ffprobe", YTDLP_JS_RUNTIME, "node"]
+    found = {b: shutil.which(b) for b in bins}
+    log.info("Engine pre-warm: %s", {k: bool(v) for k, v in found.items()})
+    return found
+
+
+def ytdlp_runtime_args() -> List[str]:
+    args: List[str] = []
+    if YTDLP_JS_RUNTIME and shutil.which(YTDLP_JS_RUNTIME):
+        args += ["--js-runtimes", YTDLP_JS_RUNTIME]
+    elif shutil.which("node"):
+        args += ["--js-runtimes", "node"]
+    if YTDLP_REMOTE_COMPONENTS:
+        args += ["--remote-components", YTDLP_REMOTE_COMPONENTS]
+    return args
+
+
 def find_cookie_for_url(url: str) -> Optional[Path]:
-    if is_no_proxy_url(url):
+    low = url.lower()
+    if is_no_proxy_url(low):
+        if YOUTUBE_COOKIE_PATH.exists() and YOUTUBE_COOKIE_PATH.stat().st_size > 0:
+            return YOUTUBE_COOKIE_PATH
+        for c in COOKIE_DIR.glob("*youtube*cookies*.txt"):
+            if c.stat().st_size > 0:
+                return c
         return None
-    m = re.search(r"https?://([^/]+)", url)
+    m = re.search(r"https?://([^/]+)", low)
     if m:
-        host = m.group(1).lower()
+        host = m.group(1)
         for c in (
             COOKIE_DIR / f"{host}_cookies.txt",
             COOKIE_DIR / f"www.{host.removeprefix('www.')}_cookies.txt",
@@ -482,17 +514,20 @@ def _merge_headers(track: dict, cookie: Optional[Path], url: str) -> Dict[str, s
 def _probe_json_once(
     url: str, cookie: Optional[Path], proxy: Optional[str]
 ) -> Tuple[dict, List[dict], List[dict]]:
-    cmd = ["yt-dlp", "-J", "--no-warnings", "--socket-timeout", "12", "--retries", "1"]
+    cmd = [
+        "yt-dlp", "-J", "--no-warnings", "--socket-timeout", "12", "--retries", "1",
+        *ytdlp_runtime_args(),
+    ]
     if proxy:
         cmd += ["--proxy", proxy]
     if cookie:
         cmd += ["--cookies", str(cookie)]
     cmd.append(url)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=75)
     out = (proc.stdout or "").strip()
     err = (proc.stderr or "").strip()
     if proc.returncode != 0 or not out.startswith("{"):
-        raise RuntimeError(err or out[:160] or "Non-JSON response")
+        raise RuntimeError(err or out[:180] or "Non-JSON response")
     data = json.loads(out)
     videos, audios = [], []
     for f in data.get("formats") or []:
@@ -504,7 +539,11 @@ def _probe_json_once(
         tbr = float(f.get("tbr") or f.get("abr") or 0)
         headers = f.get("http_headers") or data.get("http_headers") or {}
         proto = f.get("protocol") or ""
-        mode = "SEG" if (("m3u8" in proto.lower()) or (".m3u8" in furl.lower()) or ("dash" in proto.lower())) else "SPLIT"
+        mode = (
+            "SEG"
+            if (("m3u8" in proto.lower()) or (".m3u8" in furl.lower()) or ("dash" in proto.lower()))
+            else "SPLIT"
+        )
         if vcodec != "none" and h > 0:
             videos.append({
                 "id": str(fid), "label": f"{h}p", "codec": vcodec.split(".")[0],
@@ -530,9 +569,10 @@ def probe_metadata_with_failover(
         data, v, a = _probe_json_once(url, cookie, None)
         return data, v, a, f"direct({RENDER_REGION})"
     except Exception as exc:
-        errors.append(f"direct({RENDER_REGION}) -> {str(exc)[:110]}")
+        errors.append(f"direct({RENDER_REGION}) -> {str(exc)[:130]}")
         if is_no_proxy_url(url):
-            raise RuntimeError(f"Direct {RENDER_REGION} probe failed: {errors[-1]}")
+            hint = "" if cookie else " (Upload youtube.com_cookies.txt via /cookie if IP is bot-checked)"
+            raise RuntimeError(f"Direct {RENDER_REGION} probe failed: {errors[-1]}{hint}")
 
     proxies = PROXY_POOL.get_candidates(limit=8)
     if not proxies:
@@ -546,15 +586,7 @@ def probe_metadata_with_failover(
             msg = str(exc)
             if "certificate_verify_failed" in msg.lower() or "self-signed" in msg.lower():
                 PROXY_POOL.quarantine_proxy(proxy)
-            errors.append(f"{proxy} -> {msg[:110]}")
-
-    PROXY_POOL.refresh(force=True)
-    for proxy in PROXY_POOL.get_candidates(limit=6):
-        try:
-            data, v, a = _probe_json_once(url, cookie, proxy)
-            return data, v, a, proxy
-        except Exception as exc:
-            errors.append(f"{proxy} -> {str(exc)[:110]}")
+            errors.append(f"{proxy} -> {msg[:130]}")
 
     raise RuntimeError("Metadata probe failed:\n" + "\n".join(errors[-3:]))
 
@@ -589,7 +621,7 @@ def build_selector_keyboard(s: RipSession) -> InlineKeyboardMarkup:
         mode = a.get("mode") or ("SEG" if is_segmented_track(a) else "SPLIT")
         rows.append([InlineKeyboardButton(f"{'🔊 ' if picked else '🎧 '}{te}[{mode}:{a['lang']}] {a['codec']}"[:64], callback_data=f"a:{s.job_id}:{idx}")])
     rows.append([
-        InlineKeyboardButton("⚡ aria2c + cbgram", callback_data=f"g:{s.job_id}"),
+        InlineKeyboardButton(f"⚡ aria2c → {CONTAINER_EXT.upper()}", callback_data=f"g:{s.job_id}"),
         InlineKeyboardButton("🔄 Re-Probe", callback_data=f"r:{s.job_id}"),
         InlineKeyboardButton("❌", callback_data=f"x:{s.job_id}"),
     ])
@@ -598,13 +630,13 @@ def build_selector_keyboard(s: RipSession) -> InlineKeyboardMarkup:
 
 def format_session_summary(s: RipSession) -> str:
     return (
-        f"🎬 **{s.title}** (`{s.platform_key}`)\n"
-        f"🌐 Meta Source: `{s.metadata_proxy or 'pending'}` (API: `{PROXY_POOL.active_api}`)\n"
+        f"🎬 **{s.title}** (`{s.platform_key}` · `{CONTAINER_EXT.upper()}`)\n"
+        f"🌐 Meta: `{s.metadata_proxy or 'pending'}` | Sub Embed: `{'ON' if EMBED_SUBS else 'OFF'}`\n"
         f"• Video: `{s.selected_video or 'auto'}` | Audio: `{', '.join(s.selected_audios) or 'auto'}`"
     )
 
 
-# ---------------- aria2c Direct Downloader (SPLIT vs SEG) ----------------
+# ---------------- aria2c Direct Downloader + yt-dlp Fallback ----------------
 async def _run_aria2_file(
     url: str, out_path: Path, headers: dict, msg: Message, label: str
 ) -> Path:
@@ -646,15 +678,53 @@ async def _run_aria2_file(
 
 
 def _fetch_m3u8_segments(
-    playlist_url: str, headers: dict, cookie: Optional[Path]
-) -> List[str]:
+    playlist_url: str, headers: dict
+) -> Tuple[Optional[str], List[str]]:
     req = urllib.request.Request(playlist_url, headers=headers or {})
     with urllib.request.urlopen(req, timeout=20) as resp:
         text = resp.read().decode("utf-8", errors="ignore")
+    init_map: Optional[str] = None
+    m_map = re.search(r'#EXT-X-MAP:URI="([^"]+)"', text)
+    if m_map:
+        init_map = urljoin(playlist_url, m_map.group(1))
     uris = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     if uris and not any(u.endswith(".m3u8") or ".m3u8?" in u for u in uris[:3]):
-        return [urljoin(playlist_url, u) for u in uris]
-    return []
+        return init_map, [urljoin(playlist_url, u) for u in uris]
+    return None, []
+
+
+async def _ytdlp_direct_fallback(
+    fmt_id: str, session_url: str, cookie: Optional[Path], out_path: Path, msg: Message, label: str
+) -> Path:
+    cmd = [
+        "yt-dlp", "-f", fmt_id, "--no-warnings",
+        "--concurrent-fragments", str(min(ARIA2_CONNS, 8)),
+        "--newline",
+        *ytdlp_runtime_args(),
+        "-o", str(out_path), session_url,
+    ]
+    if cookie:
+        cmd += ["--cookies", str(cookie)]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+    )
+    tail: List[str] = []
+    last_edit, frame = 0.0, 0
+    assert proc.stdout is not None
+    async for raw in proc.stdout:
+        line = raw.decode(errors="ignore").strip()
+        if line:
+            tail = (tail + [line])[-5:]
+        now = time.monotonic()
+        if now - last_edit >= 2.5:
+            spin = SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]
+            frame += 1
+            await msg.edit_text(f"{spin} **yt-dlp fallback — {label}**\n`{line[:90]}`")
+            last_edit = now
+    rc = await proc.wait()
+    if rc != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+        raise RuntimeError(" | ".join(tail[-2:]) or f"yt-dlp rc={rc}")
+    return out_path
 
 
 async def _download_track(
@@ -670,17 +740,26 @@ async def _download_track(
     hdr_args = [f"--header={k}: {v}" for k, v in headers.items() if k and v]
 
     if not is_segmented_track(track):
-        return await _run_aria2_file(t_url, job_dir / f"{base}.bin", headers, msg, base)
+        try:
+            return await _run_aria2_file(t_url, job_dir / f"{base}.bin", headers, msg, base)
+        except Exception as exc:
+            if session and track.get("id"):
+                return await _ytdlp_direct_fallback(
+                    track["id"], session.url, cookie, job_dir / f"{base}_ytdlp.bin", msg, base
+                )
+            raise
 
-    segs = await asyncio.to_thread(_fetch_m3u8_segments, t_url, headers, cookie)
+    init_map, segs = await asyncio.to_thread(_fetch_m3u8_segments, t_url, headers)
     if segs:
         seg_dir = job_dir / f"{base}_segs"
         seg_dir.mkdir(parents=True, exist_ok=True)
+        entries: List[str] = []
+        if init_map:
+            entries.append(f"{init_map}\n  out=000000_init.seg")
+        entries.extend(f"{u}\n  out={i+1:06d}.seg" for i, u in enumerate(segs))
         list_file = seg_dir / "segments.txt"
-        list_file.write_text(
-            "\n".join(f"{u}\n  out={i:06d}.seg" for i, u in enumerate(segs)),
-            encoding="utf-8",
-        )
+        list_file.write_text("\n".join(entries), encoding="utf-8")
+
         proc = await asyncio.create_subprocess_exec(
             "aria2c", "-i", str(list_file), "--dir", str(seg_dir),
             "-j", str(min(ARIA2_CONNS, 12)), "-x", "4", "-s", "4", "-k", "1M",
@@ -689,52 +768,68 @@ async def _download_track(
             "--console-log-level=notice", "--summary-interval=2", *hdr_args,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )
-        tail: List[str] = []
         last_edit, frame = 0.0, 0
         assert proc.stdout is not None
         async for raw in proc.stdout:
-            line = raw.decode(errors="ignore").strip()
-            if line:
-                tail = (tail + [line])[-6:]
+            _ = raw
             now = time.monotonic()
             if now - last_edit >= 2.5:
                 done = len([p for p in seg_dir.glob("*.seg") if p.stat().st_size > 0])
-                pct = (done / max(1, len(segs))) * 100.0
+                total = len(entries)
+                pct = (done / max(1, total)) * 100.0
                 spin = SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]
                 frame += 1
                 await msg.edit_text(
                     f"{spin} **aria2c [SEG] — {base}**\n"
-                    f"`{progress_bar(pct)}` **{pct:.1f}%** ({done}/{len(segs)})"
+                    f"`{progress_bar(pct)}` **{pct:.1f}%** ({done}/{total})"
                 )
                 last_edit = now
 
         rc = await proc.wait()
         seg_files = [p for p in sorted(seg_dir.glob("*.seg")) if p.stat().st_size > 0]
-        if rc == 0 and len(seg_files) == len(segs):
+        if rc == 0 and len(seg_files) == len(entries):
             merged = job_dir / f"{base}_merged.bin"
             with merged.open("wb") as dst:
                 for sf in seg_files:
                     dst.write(sf.read_bytes())
             return merged
 
-    if session and track.get("id"):
-        yt_out = job_dir / f"{base}_ytdlp.bin"
-        yt_cmd = [
-            "yt-dlp", "-f", track["id"], "--no-warnings",
-            "--concurrent-fragments", str(min(ARIA2_CONNS, 8)),
-            "-o", str(yt_out), session.url,
-        ]
-        if cookie:
-            yt_cmd += ["--cookies", str(cookie)]
-        yt_proc = await asyncio.create_subprocess_exec(
-            *yt_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
-        )
-        out_b, _ = await yt_proc.communicate()
-        if yt_proc.returncode == 0 and yt_out.exists() and yt_out.stat().st_size > 0:
-            return yt_out
-        raise RuntimeError(f"Segmented fallback failed: {out_b.decode(errors='ignore')[-220:]}")
+        if session and track.get("id"):
+            try:
+                return await _ytdlp_direct_fallback(
+                    track["id"], session.url, cookie, job_dir / f"{base}_ytdlp.bin", msg, base
+                )
+            except Exception as fb_exc:
+                raise RuntimeError(f"aria2c segments failed (rc={rc}) & yt-dlp fallback failed: {fb_exc}")
+        raise RuntimeError(f"aria2c segments failed (rc={rc})")
 
+    if session and track.get("id"):
+        return await _ytdlp_direct_fallback(
+            track["id"], session.url, cookie, job_dir / f"{base}_ytdlp.bin", msg, base
+        )
     raise RuntimeError("Segmented download failed with no usable fallback.")
+
+
+async def fetch_subtitles(url: str, cookie: Optional[Path], sub_dir: Path) -> List[Path]:
+    if not EMBED_SUBS:
+        return []
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "yt-dlp", "--skip-download", "--write-subs", "--write-auto-subs",
+        "--sub-langs", SUB_LANGS, "--sub-format", "srt/ass/vtt",
+        "--no-warnings", *ytdlp_runtime_args(),
+        "-o", str(sub_dir / "sub.%(ext)s"), url,
+    ]
+    if cookie:
+        cmd += ["--cookies", str(cookie)]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+    )
+    await proc.communicate()
+    return sorted(
+        p for p in sub_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".srt", ".ass", ".vtt") and p.stat().st_size > 0
+    )
 
 
 def split_file_if_needed(file_path: Path) -> List[Path]:
@@ -751,7 +846,7 @@ def split_file_if_needed(file_path: Path) -> List[Path]:
     )
     dur = float(probe.stdout.strip() or "0")
     seg_time = max(1, int(dur / parts_count)) if dur > 0 else 1800
-    pattern = str(file_path.with_suffix("")) + ".part%03d.mkv"
+    pattern = str(file_path.with_suffix("")) + f".part%03d.{CONTAINER_EXT}"
     subprocess.run(
         [
             "ffmpeg", "-y", "-i", str(file_path), "-c", "copy", "-map", "0",
@@ -760,7 +855,7 @@ def split_file_if_needed(file_path: Path) -> List[Path]:
         ],
         check=True, capture_output=True, text=True,
     )
-    return sorted(file_path.parent.glob(f"{file_path.stem}.part*.mkv")) or [file_path]
+    return sorted(file_path.parent.glob(f"{file_path.stem}.part*.{CONTAINER_EXT}")) or [file_path]
 
 
 # ---------------- Commands & Callbacks ----------------
@@ -771,8 +866,8 @@ async def register_bot_commands() -> None:
             BotCommand("rip", "Probe & rip URL: /rip <url>"),
             BotCommand("platforms", "Browse all 28 OTT platforms"),
             BotCommand("proxies", "Rotate & refresh metadata proxy APIs"),
-            BotCommand("cookie", "Upload cookies.txt"),
-            BotCommand("ping", "Check region & health"),
+            BotCommand("cookie", "Upload cookies.txt (incl. youtube.com)"),
+            BotCommand("ping", "Check region & engine health"),
             BotCommand("help", "Usage guide"),
         ])
     except Exception as exc:
@@ -784,11 +879,10 @@ async def cmd_start(client: Client, message: Message) -> None:
     if not is_authorized(message.from_user.id if message.from_user else None):
         return
     await message.reply_text(
-        f"⚡ **Alien4K Ripper** (`{RENDER_REGION}`)\n"
+        f"⚡ **Alien4K Ripper** (`{RENDER_REGION}` · `{CONTAINER_EXT.upper()}`)\n"
         f"• Proxy API: `{PROXY_POOL.active_api}` ({len(PROXY_POOL.live)} live)\n"
-        f"• Transport: Direct `aria2c` ({ARIA2_CONNS}x) + `cbgram`\n"
-        f"• OTT Catalog: `{len(PLATFORMS)}` services\n\n"
-        f"Use `/rip <url>`, `/platforms`, `/proxies`, or `/cookie`."
+        f"• JS Runtime: `{YTDLP_JS_RUNTIME}` | Subs: `{'ON' if EMBED_SUBS else 'OFF'}`\n"
+        f"• OTT Catalog: `{len(PLATFORMS)}` services"
     )
 
 
@@ -818,7 +912,10 @@ async def cmd_proxies(client: Client, message: Message) -> None:
 async def cmd_ping(client: Client, message: Message) -> None:
     if not is_authorized(message.from_user.id if message.from_user else None):
         return
-    await message.reply_text(f"📡 Region: `{RENDER_REGION}` | Port: `{PORT}` | DB: `ok`")
+    yt_cookie = YOUTUBE_COOKIE_PATH.exists() and YOUTUBE_COOKIE_PATH.stat().st_size > 0
+    await message.reply_text(
+        f"📡 Region: `{RENDER_REGION}` | Port: `{PORT}` | YT Cookie: `{'yes' if yt_cookie else 'no'}`"
+    )
 
 
 @app.on_message(filters.command("cookie") & filters.private)
@@ -826,7 +923,10 @@ async def cmd_cookie(client: Client, message: Message) -> None:
     if not is_authorized(message.from_user.id if message.from_user else None):
         return
     AWAITING_COOKIE_USERS.add(message.from_user.id)
-    await message.reply_text(f"🍪 Send `cookies.txt` to save at `{DEFAULT_COOKIE_PATH}`.")
+    await message.reply_text(
+        f"🍪 Send `cookies.txt` (name it `youtube.com_cookies.txt` for YouTube, "
+        f"or default `{DEFAULT_COOKIE_PATH}`)."
+    )
 
 
 @app.on_message(filters.document & filters.private)
@@ -837,11 +937,12 @@ async def handle_cookie(client: Client, message: Message) -> None:
     fname = (message.document.file_name or "").lower()
     if uid not in AWAITING_COOKIE_USERS and not fname.endswith(".txt"):
         return
-    dest = (
-        COOKIE_DIR / sanitize_filename(message.document.file_name)
-        if "cookie" in fname
-        else DEFAULT_COOKIE_PATH
-    )
+    if "youtube" in fname:
+        dest = YOUTUBE_COOKIE_PATH
+    elif "cookie" in fname:
+        dest = COOKIE_DIR / sanitize_filename(message.document.file_name)
+    else:
+        dest = DEFAULT_COOKIE_PATH
     await message.download(file_name=str(dest))
     AWAITING_COOKIE_USERS.discard(uid)
     await message.reply_text(f"✅ Saved `{dest}`.")
@@ -857,7 +958,7 @@ async def cmd_rip(client: Client, message: Message) -> None:
         return
     url = parts[1].strip()
     cookie = find_cookie_for_url(url)
-    st = await message.reply_text(f"⠋ Probing metadata (`{RENDER_REGION}` → proxy APIs)...")
+    st = await message.reply_text(f"⠋ Probing metadata (`{RENDER_REGION}`)...")
     try:
         data, videos, audios, meta_src = await asyncio.to_thread(
             probe_metadata_with_failover, url, cookie
@@ -979,15 +1080,15 @@ async def handle_callback(client: Client, query: CallbackQuery) -> None:
         if job_id in ACTIVE_RUNS:
             await query.answer("Already downloading...", show_alert=True)
             return
-        await query.answer("Starting aria2c...")
+        await query.answer("Starting pipeline...")
         asyncio.create_task(run_pipeline(query.message, sess))
 
 
 async def run_pipeline(msg: Message, sess: RipSession) -> None:
     ACTIVE_RUNS.add(sess.job_id)
     job_dir = WORK_DIR / sess.job_id
-    out_name = f"{sess.title}.{sess.year}.{sess.source}.H264-{sess.tag}.mkv"
-    final_mkv = job_dir / out_name
+    out_name = f"{sess.title}.{sess.year}.{sess.source}.{CONTAINER_EXT.upper()}-{sess.tag}.{CONTAINER_EXT}"
+    final_media = job_dir / out_name
     try:
         vid_map = {v["id"]: v for v in sess.videos}
         aud_map = {a["id"]: a for a in sess.audios}
@@ -1002,25 +1103,52 @@ async def run_pipeline(msg: Message, sess: RipSession) -> None:
             await _download_track(at, job_dir, f"audio_{i}", cookie, msg, sess)
             for i, at in enumerate(auds)
         ]
+        sub_files = await fetch_subtitles(sess.url, cookie, job_dir / "subs")
 
-        await msg.edit_text("🔧 **Muxing MKV (`ffmpeg -c copy`)...**")
+        await msg.edit_text(f"🔧 **Lossless Muxing `{CONTAINER_EXT.upper()}` (`ffmpeg -c copy`)...**")
         ff_cmd = ["ffmpeg", "-y", "-i", str(v_file)]
         for af in a_files:
             ff_cmd += ["-i", str(af)]
-        ff_cmd += ["-map", "0:v:0"] + [
-            f for i in range(len(a_files)) for f in ("-map", f"{i+1}:a:0?")
-        ]
+        for sf in sub_files:
+            ff_cmd += ["-i", str(sf)]
+
+        ff_cmd += ["-map", "0:v:0"]
+        for i in range(len(a_files)):
+            ff_cmd += ["-map", f"{i+1}:a:0?"]
         if not a_files:
             ff_cmd += ["-map", "0:a?"]
-        ff_cmd += ["-c", "copy", str(final_mkv)]
+
+        sub_input_offset = 1 + len(a_files)
+        for s_idx in range(len(sub_files)):
+            ff_cmd += ["-map", f"{sub_input_offset + s_idx}:0"]
+
+        ff_cmd += ["-c:v", "copy", "-c:a", "copy"]
+        if sub_files:
+            ff_cmd += ["-c:s", "mov_text" if CONTAINER_EXT == "mp4" else "srt"]
+        ff_cmd.append(str(final_media))
+
         proc = await asyncio.create_subprocess_exec(
             *ff_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
-        await proc.communicate()
-        if proc.returncode != 0 or not final_mkv.exists():
-            raise RuntimeError("ffmpeg mux failed (tracks may be DRM-protected or incompatible).")
+        ff_out, _ = await proc.communicate()
+        if proc.returncode != 0 or not final_media.exists():
+            # Retry without embedded subs in case of ASS/VTT container mismatch
+            retry_cmd = [
+                "ffmpeg", "-y", "-i", str(v_file),
+                *[x for af in a_files for x in ("-i", str(af))],
+                "-map", "0:v:0",
+                *[x for i in range(len(a_files)) for x in ("-map", f"{i+1}:a:0?")],
+                *(["-map", "0:a?"] if not a_files else []),
+                "-c", "copy", str(final_media),
+            ]
+            p2 = await asyncio.create_subprocess_exec(
+                *retry_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+            )
+            await p2.communicate()
+            if p2.returncode != 0 or not final_media.exists():
+                raise RuntimeError(f"ffmpeg mux failed: {ff_out.decode(errors='ignore')[-200:]}")
 
-        parts = await asyncio.to_thread(split_file_if_needed, final_mkv)
+        parts = await asyncio.to_thread(split_file_if_needed, final_media)
         for idx, part in enumerate(parts, start=1):
             up_start, last_edit = time.monotonic(), 0.0
 
@@ -1067,6 +1195,7 @@ async def start_health_server() -> Optional[asyncio.AbstractServer]:
                     "region": RENDER_REGION,
                     "api": PROXY_POOL.active_api,
                     "live": len(PROXY_POOL.live),
+                    "js_runtime": YTDLP_JS_RUNTIME,
                 }
             ).encode()
             writer.write(
@@ -1094,16 +1223,18 @@ async def start_health_server() -> Optional[asyncio.AbstractServer]:
 
 
 async def main() -> None:
+    warm_binaries()
     srv = await start_health_server()
     try:
         await app.start()
         await register_bot_commands()
         live = await asyncio.to_thread(PROXY_POOL.refresh, False)
         log.info(
-            "Online | region=%s | api=%s | live=%s",
+            "Online | region=%s | api=%s | live=%s | js=%s",
             RENDER_REGION,
             PROXY_POOL.active_api,
             live,
+            YTDLP_JS_RUNTIME,
         )
         await asyncio.Event().wait()
     finally:
