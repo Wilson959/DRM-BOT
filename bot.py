@@ -213,7 +213,7 @@ class MetadataProxyPool:
 
     def _fetch_url(self, url: str, timeout: float = 10.0) -> str:
         req = urllib.request.Request(
-            url, headers={"User-Agent": "Mozilla/5.0 (compatible; Alien4KBot/2.0)"}
+            url, headers={"User-Agent": "Mozilla/5.0 (compatible; Alien4KBot/2.1)"}
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", errors="ignore")
@@ -235,7 +235,6 @@ class MetadataProxyPool:
                 seen.add(p)
                 candidates.append(p)
 
-        # API 1: ProxyScrape v4 (country-filtered, then unfiltered fallback)
         for country_q in (f"&country={self.country}", ""):
             for proto in ("http", "socks4", "socks5"):
                 url = (
@@ -256,7 +255,6 @@ class MetadataProxyPool:
             if candidates:
                 break
 
-        # API 2: PubProxy failover
         if not candidates:
             for proto in ("http", "socks4", "socks5"):
                 url = f"http://pubproxy.com/api/proxy?format=json&limit=5&country={self.country}&type={proto}"
@@ -270,10 +268,12 @@ class MetadataProxyPool:
                 except Exception:
                     pass
 
-        # API 3: Geonode public JSON API failover
         if not candidates:
             try:
-                url = f"https://proxylist.geonode.com/api/proxy-list?country={self.country}&limit=50&page=1&sort_by=lastChecked&sort_type=desc"
+                url = (
+                    f"https://proxylist.geonode.com/api/proxy-list?country={self.country}"
+                    "&limit=50&page=1&sort_by=lastChecked&sort_type=desc"
+                )
                 data = json.loads(self._fetch_url(url, timeout=10.0))
                 for entry in data.get("data", []):
                     ip, port = entry.get("ip"), entry.get("port")
@@ -285,7 +285,6 @@ class MetadataProxyPool:
             except Exception:
                 pass
 
-        # API 4: monosans proxies.json failover
         try:
             items = json.loads(
                 self._fetch_url(
@@ -296,7 +295,9 @@ class MetadataProxyPool:
             before = len(candidates)
             for item in items:
                 cc = str(
-                    (item.get("geolocation") or {}).get("country", {}).get("iso_code", "")
+                    (item.get("geolocation") or {})
+                    .get("country", {})
+                    .get("iso_code", "")
                 ).upper()
                 if cc == self.country and item.get("host") and item.get("port"):
                     add(
@@ -431,7 +432,41 @@ def find_cookie_for_url(url: str) -> Optional[Path]:
     return files[0] if files else None
 
 
-def _probe_json_once(url: str, cookie: Optional[Path], proxy: Optional[str]) -> Tuple[dict, List[dict], List[dict]]:
+def _cookie_header_from_file(cookie: Optional[Path], url: str) -> str:
+    if not cookie or not cookie.exists():
+        return ""
+    m = re.search(r"https?://([^/]+)", url)
+    host = re.sub(r"^www\.", "", m.group(1).lower()) if m else ""
+    pairs: List[str] = []
+    for line in cookie.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 7:
+            domain = parts[0].lstrip(".").lower()
+            if not host or domain in host or host in domain:
+                pairs.append(f"{parts[5]}={parts[6]}")
+    return "; ".join(pairs)
+
+
+def _merge_headers(track: dict, cookie: Optional[Path], url: str) -> Dict[str, str]:
+    headers = dict(track.get("headers") or {})
+    headers.setdefault("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+    m = re.match(r"^(https?://[^/]+)", url)
+    if m:
+        origin = m.group(1)
+        headers.setdefault("Origin", origin)
+        headers.setdefault("Referer", origin + "/")
+    if "Cookie" not in headers and "cookie" not in headers:
+        cookie_hdr = _cookie_header_from_file(cookie, url)
+        if cookie_hdr:
+            headers["Cookie"] = cookie_hdr
+    return headers
+
+
+def _probe_json_once(
+    url: str, cookie: Optional[Path], proxy: Optional[str]
+) -> Tuple[dict, List[dict], List[dict]]:
     cmd = ["yt-dlp", "-J", "--no-warnings", "--socket-timeout", "12", "--retries", "1"]
     if proxy:
         cmd += ["--proxy", proxy]
@@ -462,16 +497,16 @@ def _probe_json_once(url: str, cookie: Optional[Path], proxy: Optional[str]) -> 
     return data, videos[:12], audios[:18]
 
 
-def probe_metadata_with_failover(url: str, cookie: Optional[Path]) -> Tuple[dict, List[dict], List[dict], str]:
+def probe_metadata_with_failover(
+    url: str, cookie: Optional[Path]
+) -> Tuple[dict, List[dict], List[dict], str]:
     errors: List[str] = []
-    # 1. Singapore / direct first
     try:
         data, v, a = _probe_json_once(url, cookie, None)
         return data, v, a, f"direct({RENDER_REGION})"
     except Exception as exc:
         errors.append(f"direct({RENDER_REGION}) -> {str(exc)[:110]}")
 
-    # 2. Rotate metadata proxies across failover APIs
     proxies = PROXY_POOL.get_candidates(limit=8)
     if not proxies:
         PROXY_POOL.refresh(force=True)
@@ -486,7 +521,6 @@ def probe_metadata_with_failover(url: str, cookie: Optional[Path]) -> Tuple[dict
                 PROXY_POOL.quarantine_proxy(proxy)
             errors.append(f"{proxy} -> {msg[:110]}")
 
-    # 3. Force API refresh once more
     PROXY_POOL.refresh(force=True)
     for proxy in PROXY_POOL.get_candidates(limit=6):
         try:
@@ -504,31 +538,31 @@ def build_platforms_keyboard(job_id: str, active_key: str) -> InlineKeyboardMark
     row: List[InlineKeyboardButton] = []
     for idx, (label, key) in enumerate(PLATFORM_ITEMS):
         mark = "✓ " if key == active_key else ""
-        row.append(InlineKeyboardButton(f"{mark}{label}"[:30], callback_data=f"p|{job_id}|{idx}"))
+        row.append(InlineKeyboardButton(f"{mark}{label}"[:30], callback_data=f"p:{job_id}:{idx}"))
         if len(row) == 2:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
-    rows.append([InlineKeyboardButton("⬅️ Back to Tracks", callback_data=f"back|{job_id}")])
+    rows.append([InlineKeyboardButton("⬅️ Back to Tracks", callback_data=f"back:{job_id}")])
     return InlineKeyboardMarkup(rows)
 
 
 def build_selector_keyboard(s: RipSession) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(f"📺 OTT: {s.platform_key} (Change)", callback_data=f"pmenu|{s.job_id}")]
+        [InlineKeyboardButton(f"📺 OTT: {s.platform_key} (Change)", callback_data=f"pmenu:{s.job_id}")]
     ]
     for idx, v in enumerate(s.videos[:5]):
         mark = "✅ " if s.selected_video == v["id"] else ""
-        rows.append([InlineKeyboardButton(f"{mark}🎬 {v['label']} ({v['codec']})"[:64], callback_data=f"v|{s.job_id}|{idx}")])
+        rows.append([InlineKeyboardButton(f"{mark}🎬 {v['label']} ({v['codec']})"[:64], callback_data=f"v:{s.job_id}:{idx}")])
     for idx, a in enumerate(s.audios[:8]):
         picked = a["id"] in s.selected_audios
         te = "🇮🇳 " if a["lang"].startswith(("te", "tel")) else ""
-        rows.append([InlineKeyboardButton(f"{'🔊 ' if picked else '🎧 '}{te}[{a['lang']}] {a['codec']}"[:64], callback_data=f"a|{s.job_id}|{idx}")])
+        rows.append([InlineKeyboardButton(f"{'🔊 ' if picked else '🎧 '}{te}[{a['lang']}] {a['codec']}"[:64], callback_data=f"a:{s.job_id}:{idx}")])
     rows.append([
-        InlineKeyboardButton("⚡ aria2c + cbgram", callback_data=f"g|{s.job_id}"),
-        InlineKeyboardButton("🔄 Re-Probe", callback_data=f"r|{s.job_id}"),
-        InlineKeyboardButton("❌", callback_data=f"x|{s.job_id}"),
+        InlineKeyboardButton("⚡ aria2c + cbgram", callback_data=f"g:{s.job_id}"),
+        InlineKeyboardButton("🔄 Re-Probe", callback_data=f"r:{s.job_id}"),
+        InlineKeyboardButton("❌", callback_data=f"x:{s.job_id}"),
     ])
     return InlineKeyboardMarkup(rows)
 
@@ -541,8 +575,10 @@ def format_session_summary(s: RipSession) -> str:
     )
 
 
-# ---------------- aria2c Direct Downloader (No Proxy) ----------------
-async def _run_aria2_file(url: str, out_path: Path, headers: dict, msg: Message, label: str) -> Path:
+# ---------------- aria2c Direct Downloader (No Proxy + rc=22 Fallback) ----------------
+async def _run_aria2_file(
+    url: str, out_path: Path, headers: dict, msg: Message, label: str
+) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     hdr_args = [f"--header={k}: {v}" for k, v in (headers or {}).items() if k and v]
     cmd = [
@@ -551,7 +587,9 @@ async def _run_aria2_file(url: str, out_path: Path, headers: dict, msg: Message,
         "--min-split-size", "1M", "--file-allocation", "none", "--continue=true",
         "--summary-interval", "2", "--console-log-level=warn", *hdr_args, url,
     ]
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+    )
     last_edit, pct, speed, frame = 0.0, 0.0, "0 B/s", 0
     assert proc.stdout is not None
     async for raw in proc.stdout:
@@ -566,7 +604,10 @@ async def _run_aria2_file(url: str, out_path: Path, headers: dict, msg: Message,
         if now - last_edit >= 2.5:
             spin = SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]
             frame += 1
-            await msg.edit_text(f"{spin} **aria2c ({ARIA2_CONNS}x) — {label}**\n`{progress_bar(pct)}` **{pct:.1f}%** | `{speed}`")
+            await msg.edit_text(
+                f"{spin} **aria2c ({ARIA2_CONNS}x) — {label}**\n"
+                f"`{progress_bar(pct)}` **{pct:.1f}%** | `{speed}`"
+            )
             last_edit = now
     rc = await proc.wait()
     if rc != 0 or not out_path.exists():
@@ -574,12 +615,10 @@ async def _run_aria2_file(url: str, out_path: Path, headers: dict, msg: Message,
     return out_path
 
 
-def _fetch_m3u8_segments(playlist_url: str, headers: dict, cookie: Optional[Path]) -> List[str]:
+def _fetch_m3u8_segments(
+    playlist_url: str, headers: dict, cookie: Optional[Path]
+) -> List[str]:
     req = urllib.request.Request(playlist_url, headers=headers or {})
-    if cookie and cookie.exists():
-        pairs = [f"{p[5]}={p[6]}" for line in cookie.read_text(errors="ignore").splitlines() if not line.startswith("#") and len(p := line.split("\t")) >= 7]
-        if pairs and "Cookie" not in req.headers:
-            req.add_header("Cookie", "; ".join(pairs))
     with urllib.request.urlopen(req, timeout=20) as resp:
         text = resp.read().decode("utf-8", errors="ignore")
     uris = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
@@ -588,33 +627,90 @@ def _fetch_m3u8_segments(playlist_url: str, headers: dict, cookie: Optional[Path
     return []
 
 
-async def _download_track(track: dict, job_dir: Path, base: str, cookie: Optional[Path], msg: Message) -> Path:
-    t_url, headers, proto = track["url"], track.get("headers") or {}, (track.get("protocol") or "").lower()
+async def _download_track(
+    track: dict,
+    job_dir: Path,
+    base: str,
+    cookie: Optional[Path],
+    msg: Message,
+    session: Optional[RipSession] = None,
+) -> Path:
+    t_url = track["url"]
+    headers = _merge_headers(track, cookie, t_url)
+    proto = (track.get("protocol") or "").lower()
+    hdr_args = [f"--header={k}: {v}" for k, v in headers.items() if k and v]
+
     if "m3u8" in proto or ".m3u8" in t_url.lower():
         segs = await asyncio.to_thread(_fetch_m3u8_segments, t_url, headers, cookie)
         if segs:
             seg_dir = job_dir / f"{base}_segs"
             seg_dir.mkdir(parents=True, exist_ok=True)
             list_file = seg_dir / "segments.txt"
-            list_file.write_text("\n".join(f"{u}\n  out={i:06d}.seg" for i, u in enumerate(segs)), encoding="utf-8")
-            hdr_args = [f"--header={k}: {v}" for k, v in headers.items() if k and v]
+            list_file.write_text(
+                "\n".join(f"{u}\n  out={i:06d}.seg" for i, u in enumerate(segs)),
+                encoding="utf-8",
+            )
             proc = await asyncio.create_subprocess_exec(
                 "aria2c", "-i", str(list_file), "--dir", str(seg_dir),
-                "--max-concurrent-downloads", str(min(ARIA2_CONNS, 16)),
-                "--file-allocation", "none", "--continue=true", "--summary-interval", "2",
+                "--max-concurrent-downloads", str(min(ARIA2_CONNS, 12)),
+                "--max-connection-per-server", "4",
+                "--file-allocation", "none", "--continue=true",
+                "--allow-overwrite=true", "--auto-file-renaming=false",
+                "--console-log-level=notice", "--summary-interval", "2",
                 *hdr_args,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             )
+            tail: List[str] = []
+            last_edit, frame = 0.0, 0
             assert proc.stdout is not None
-            async for _ in proc.stdout:
-                pass
-            await proc.wait()
-            merged = job_dir / f"{base}_merged.bin"
-            with merged.open("wb") as dst:
-                for sf in sorted(seg_dir.glob("*.seg")):
-                    dst.write(sf.read_bytes())
-            if merged.stat().st_size > 0:
+            async for raw in proc.stdout:
+                line = raw.decode(errors="ignore").strip()
+                if line:
+                    tail = (tail + [line])[-6:]
+                now = time.monotonic()
+                if now - last_edit >= 2.5:
+                    done = len([p for p in seg_dir.glob("*.seg") if p.stat().st_size > 0])
+                    pct = (done / max(1, len(segs))) * 100.0
+                    spin = SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]
+                    frame += 1
+                    await msg.edit_text(
+                        f"{spin} **aria2c Segments — {base}**\n"
+                        f"`{progress_bar(pct)}` **{pct:.1f}%** ({done}/{len(segs)})"
+                    )
+                    last_edit = now
+
+            rc = await proc.wait()
+            seg_files = [p for p in sorted(seg_dir.glob("*.seg")) if p.stat().st_size > 0]
+            if rc == 0 and len(seg_files) == len(segs):
+                merged = job_dir / f"{base}_merged.bin"
+                with merged.open("wb") as dst:
+                    for sf in seg_files:
+                        dst.write(sf.read_bytes())
                 return merged
+
+            # Direct yt-dlp fallback (no proxy) on HTTP 22 / partial segments
+            if session and track.get("id"):
+                yt_out = job_dir / f"{base}_ytdlp.bin"
+                yt_cmd = [
+                    "yt-dlp", "-f", track["id"], "--no-warnings",
+                    "--concurrent-fragments", str(min(ARIA2_CONNS, 8)),
+                    "-o", str(yt_out), session.url,
+                ]
+                if cookie:
+                    yt_cmd += ["--cookies", str(cookie)]
+                yt_proc = await asyncio.create_subprocess_exec(
+                    *yt_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+                )
+                yt_out_bytes, _ = await yt_proc.communicate()
+                if yt_proc.returncode == 0 and yt_out.exists() and yt_out.stat().st_size > 0:
+                    return yt_out
+                detail = yt_out_bytes.decode(errors="ignore")[-220:]
+                raise RuntimeError(
+                    f"aria2c segments failed (rc={rc}) & yt-dlp fallback failed: {detail}"
+                )
+
+            raise RuntimeError(f"aria2c segments failed (rc={rc}): {' | '.join(tail[-2:])}")
+
     return await _run_aria2_file(t_url, job_dir / f"{base}.bin", headers, msg, base)
 
 
@@ -624,14 +720,21 @@ def split_file_if_needed(file_path: Path) -> List[Path]:
         return [file_path]
     parts_count = math.ceil(size / MAX_PART_BYTES)
     probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(file_path)],
+        [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(file_path),
+        ],
         capture_output=True, text=True,
     )
     dur = float(probe.stdout.strip() or "0")
     seg_time = max(1, int(dur / parts_count)) if dur > 0 else 1800
     pattern = str(file_path.with_suffix("")) + ".part%03d.mkv"
     subprocess.run(
-        ["ffmpeg", "-y", "-i", str(file_path), "-c", "copy", "-map", "0", "-f", "segment", "-segment_time", str(seg_time), "-reset_timestamps", "1", pattern],
+        [
+            "ffmpeg", "-y", "-i", str(file_path), "-c", "copy", "-map", "0",
+            "-f", "segment", "-segment_time", str(seg_time), "-reset_timestamps", "1",
+            pattern,
+        ],
         check=True, capture_output=True, text=True,
     )
     return sorted(file_path.parent.glob(f"{file_path.stem}.part*.mkv")) or [file_path]
@@ -673,7 +776,10 @@ async def cmd_platforms(client: Client, message: Message) -> None:
     job_id = uuid.uuid4().hex[:8]
     sess = RipSession(job_id=job_id, user_id=message.from_user.id, url="")
     STORE.save(sess, message.chat.id)
-    await message.reply_text("📺 **Supported OTT Services**", reply_markup=build_platforms_keyboard(job_id, sess.platform_key))
+    await message.reply_text(
+        "📺 **Supported OTT Services**",
+        reply_markup=build_platforms_keyboard(job_id, sess.platform_key),
+    )
 
 
 @app.on_message(filters.command("proxies") & filters.private)
@@ -708,7 +814,11 @@ async def handle_cookie(client: Client, message: Message) -> None:
     fname = (message.document.file_name or "").lower()
     if uid not in AWAITING_COOKIE_USERS and not fname.endswith(".txt"):
         return
-    dest = COOKIE_DIR / sanitize_filename(message.document.file_name) if "cookie" in fname else DEFAULT_COOKIE_PATH
+    dest = (
+        COOKIE_DIR / sanitize_filename(message.document.file_name)
+        if "cookie" in fname
+        else DEFAULT_COOKIE_PATH
+    )
     await message.download(file_name=str(dest))
     AWAITING_COOKIE_USERS.discard(uid)
     await message.reply_text(f"✅ Saved `{dest}`.")
@@ -726,14 +836,24 @@ async def cmd_rip(client: Client, message: Message) -> None:
     cookie = find_cookie_for_url(url)
     st = await message.reply_text(f"⠋ Probing metadata (`{RENDER_REGION}` → proxy APIs)...")
     try:
-        data, videos, audios, meta_src = await asyncio.to_thread(probe_metadata_with_failover, url, cookie)
+        data, videos, audios, meta_src = await asyncio.to_thread(
+            probe_metadata_with_failover, url, cookie
+        )
     except Exception as exc:
         await st.edit_text(f"❌ `{exc}`")
         return
 
     job_id = uuid.uuid4().hex[:8]
     te = [a["id"] for a in audios if a["lang"].startswith(("te", "tel"))]
-    plat_key = "JIOHOTSTAR" if "hotstar" in url.lower() else ("AMZN" if "primevideo" in url.lower() or "amazon" in url.lower() else ("NETFLIX" if "netflix" in url.lower() else "WEB-DL"))
+    plat_key = (
+        "JIOHOTSTAR"
+        if "hotstar" in url.lower()
+        else (
+            "AMZN"
+            if "primevideo" in url.lower() or "amazon" in url.lower()
+            else ("NETFLIX" if "netflix" in url.lower() else "WEB-DL")
+        )
+    )
     sess = RipSession(
         job_id=job_id,
         user_id=message.from_user.id,
@@ -767,10 +887,14 @@ async def handle_callback(client: Client, query: CallbackQuery) -> None:
 
     if action == "pmenu":
         await query.answer()
-        await query.message.edit_reply_markup(reply_markup=build_platforms_keyboard(job_id, sess.platform_key))
+        await query.message.edit_reply_markup(
+            reply_markup=build_platforms_keyboard(job_id, sess.platform_key)
+        )
     elif action == "back":
         await query.answer()
-        await query.message.edit_text(format_session_summary(sess), reply_markup=build_selector_keyboard(sess))
+        await query.message.edit_text(
+            format_session_summary(sess), reply_markup=build_selector_keyboard(sess)
+        )
     elif action == "p" and len(parts) == 3 and parts[2].isdigit():
         idx = int(parts[2])
         if 0 <= idx < len(PLATFORM_ITEMS):
@@ -780,32 +904,47 @@ async def handle_callback(client: Client, query: CallbackQuery) -> None:
             STORE.save(sess, chat_id)
             await query.answer(f"Platform: {key}")
             if sess.url:
-                await query.message.edit_text(format_session_summary(sess), reply_markup=build_selector_keyboard(sess))
+                await query.message.edit_text(
+                    format_session_summary(sess), reply_markup=build_selector_keyboard(sess)
+                )
             else:
-                await query.message.edit_reply_markup(reply_markup=build_platforms_keyboard(job_id, key))
+                await query.message.edit_reply_markup(
+                    reply_markup=build_platforms_keyboard(job_id, key)
+                )
     elif action == "v" and len(parts) == 3 and parts[2].isdigit():
         idx = int(parts[2])
         if 0 <= idx < len(sess.videos):
             sess.selected_video = sess.videos[idx]["id"]
             STORE.save(sess, chat_id)
             await query.answer(f"Video: {sess.videos[idx]['label']}")
-            await query.message.edit_text(format_session_summary(sess), reply_markup=build_selector_keyboard(sess))
+            await query.message.edit_text(
+                format_session_summary(sess), reply_markup=build_selector_keyboard(sess)
+            )
     elif action == "a" and len(parts) == 3 and parts[2].isdigit():
         idx = int(parts[2])
         if 0 <= idx < len(sess.audios):
             aid = sess.audios[idx]["id"]
-            sess.selected_audios.remove(aid) if aid in sess.selected_audios else sess.selected_audios.append(aid)
+            if aid in sess.selected_audios:
+                sess.selected_audios.remove(aid)
+            else:
+                sess.selected_audios.append(aid)
             STORE.save(sess, chat_id)
             await query.answer("Audio updated")
-            await query.message.edit_text(format_session_summary(sess), reply_markup=build_selector_keyboard(sess))
+            await query.message.edit_text(
+                format_session_summary(sess), reply_markup=build_selector_keyboard(sess)
+            )
     elif action == "r":
         await query.answer("Re-probing...")
         cookie = find_cookie_for_url(sess.url)
         try:
-            data, v, a, src = await asyncio.to_thread(probe_metadata_with_failover, sess.url, cookie)
+            data, v, a, src = await asyncio.to_thread(
+                probe_metadata_with_failover, sess.url, cookie
+            )
             sess.videos, sess.audios, sess.metadata_proxy = v, a, src
             STORE.save(sess, chat_id)
-            await query.message.edit_text(format_session_summary(sess), reply_markup=build_selector_keyboard(sess))
+            await query.message.edit_text(
+                format_session_summary(sess), reply_markup=build_selector_keyboard(sess)
+            )
         except Exception as exc:
             await query.message.edit_text(f"❌ Re-probe failed: `{exc}`")
     elif action == "x":
@@ -834,18 +973,25 @@ async def run_pipeline(msg: Message, sess: RipSession) -> None:
         if not vid:
             raise RuntimeError("No video track in session.")
 
-        v_file = await _download_track(vid, job_dir, "video", cookie, msg)
-        a_files = [await _download_track(at, job_dir, f"audio_{i}", cookie, msg) for i, at in enumerate(auds)]
+        v_file = await _download_track(vid, job_dir, "video", cookie, msg, sess)
+        a_files = [
+            await _download_track(at, job_dir, f"audio_{i}", cookie, msg, sess)
+            for i, at in enumerate(auds)
+        ]
 
         await msg.edit_text("🔧 **Muxing MKV (`ffmpeg -c copy`)...**")
         ff_cmd = ["ffmpeg", "-y", "-i", str(v_file)]
         for af in a_files:
             ff_cmd += ["-i", str(af)]
-        ff_cmd += ["-map", "0:v:0"] + [f for i in range(len(a_files)) for f in ("-map", f"{i+1}:a:0?")]
+        ff_cmd += ["-map", "0:v:0"] + [
+            f for i in range(len(a_files)) for f in ("-map", f"{i+1}:a:0?")
+        ]
         if not a_files:
             ff_cmd += ["-map", "0:a?"]
         ff_cmd += ["-c", "copy", str(final_mkv)]
-        proc = await asyncio.create_subprocess_exec(*ff_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        proc = await asyncio.create_subprocess_exec(
+            *ff_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+        )
         await proc.communicate()
         if proc.returncode != 0 or not final_mkv.exists():
             raise RuntimeError("ffmpeg mux failed (tracks may be DRM-protected or incompatible).")
@@ -862,9 +1008,18 @@ async def run_pipeline(msg: Message, sess: RipSession) -> None:
                 last_edit = now
                 pct = (current / total * 100.0) if total else 0.0
                 spd = f"{(current / max(0.01, now - up_start)) / (1024*1024):.2f} MB/s"
-                await msg.edit_text(f"📤 **cbgram Upload {idx}/{len(parts)}**\n`{progress_bar(pct)}` **{pct:.1f}%** | `{spd}`")
+                await msg.edit_text(
+                    f"📤 **cbgram Upload {idx}/{len(parts)}**\n"
+                    f"`{progress_bar(pct)}` **{pct:.1f}%** | `{spd}`"
+                )
 
-            await app.send_video(chat_id=msg.chat.id, video=str(part), caption=f"🎬 **{part.name}** ({idx}/{len(parts)})", supports_streaming=True, progress=on_progress)
+            await app.send_video(
+                chat_id=msg.chat.id,
+                video=str(part),
+                caption=f"🎬 **{part.name}** ({idx}/{len(parts)})",
+                supports_streaming=True,
+                progress=on_progress,
+            )
 
         STORE.delete(sess.job_id)
         await msg.edit_text(f"✅ Done: `{out_name}` ({len(parts)} part(s)).")
@@ -877,11 +1032,24 @@ async def run_pipeline(msg: Message, sess: RipSession) -> None:
 
 # ---------------- Render Web Service Health Server ----------------
 async def start_health_server() -> Optional[asyncio.AbstractServer]:
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def handle(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
         try:
             await reader.read(1024)
-            body = json.dumps({"status": "ok", "region": RENDER_REGION, "api": PROXY_POOL.active_api, "live": len(PROXY_POOL.live)}).encode()
-            writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+            body = json.dumps(
+                {
+                    "status": "ok",
+                    "region": RENDER_REGION,
+                    "api": PROXY_POOL.active_api,
+                    "live": len(PROXY_POOL.live),
+                }
+            ).encode()
+            writer.write(
+                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                + body
+            )
             await writer.drain()
         except Exception:
             pass
@@ -891,6 +1059,7 @@ async def start_health_server() -> Optional[asyncio.AbstractServer]:
                 await writer.wait_closed()
             except Exception:
                 pass
+
     try:
         srv = await asyncio.start_server(handle, "0.0.0.0", PORT)
         log.info("Health server on 0.0.0.0:%s", PORT)
@@ -906,7 +1075,12 @@ async def main() -> None:
         await app.start()
         await register_bot_commands()
         live = await asyncio.to_thread(PROXY_POOL.refresh, False)
-        log.info("Online | region=%s | api=%s | live=%s", RENDER_REGION, PROXY_POOL.active_api, live)
+        log.info(
+            "Online | region=%s | api=%s | live=%s",
+            RENDER_REGION,
+            PROXY_POOL.active_api,
+            live,
+        )
         await asyncio.Event().wait()
     finally:
         try:
