@@ -1,26 +1,22 @@
-FROM python:3.12-slim
+FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    WORK_DIR=/app/downloads \
-    COOKIE_DIR=/app/cookies \
-    RENDER_REGION=singapore
+    RENDER_STORE_DIR=/var/data/nf_store \
+    CHECKER_THREADS=32
 
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
-    aria2 \
+    unzip \
     ca-certificates \
-    curl \
-    iputils-ping \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bot.py .
+COPY nf_checker_orig.py bot.py ./
 
-RUN mkdir -p /app/downloads /app/cookies
+RUN mkdir -p /app/uploads /app/work /var/data/nf_store
 
-CMD ["python", "bot.py"]
+CMD ["python", "-u", "bot.py"]
