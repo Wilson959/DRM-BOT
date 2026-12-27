@@ -1,8 +1,3 @@
-cbgram==3.1.9
-cbcrypto==0.6.1
-aiofiles>=24.1.0
-python-telegram-bot==21.6
-requests==2.32.3
-urllib3==2.2.3
-telethon==1.37.0
-python-dotenv==1.0.1
+requests>=2.32.0
+urllib3>=2.2.0
+curl_cffi>=0.7.0
