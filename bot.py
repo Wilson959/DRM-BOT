@@ -1,9 +1,11 @@
 import asyncio
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import zipfile
@@ -25,9 +27,56 @@ from telegram.ext import (
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
-import nf_checker_orig as nf
-
 load_dotenv()
+
+CANDIDATE_CHECKER_FILES = (
+    "nf_checker_orig.py",
+    "checker.py",
+    "main.py",
+    "nf.py",
+)
+
+
+def _load_checker_module():
+    search_dirs = [Path(__file__).resolve().parent, Path.cwd()]
+    seen = set()
+
+    for base in search_dirs:
+        for name in CANDIDATE_CHECKER_FILES:
+            candidate = (base / name).resolve()
+            if candidate in seen or not candidate.exists() or candidate.name == "bot.py":
+                continue
+            seen.add(candidate)
+            spec = importlib.util.spec_from_file_location("nf_checker_runtime", candidate)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                if hasattr(mod, "check_cookies") and hasattr(mod, "extract_info"):
+                    return mod
+
+        for candidate in sorted(base.glob("*.py")):
+            resolved = candidate.resolve()
+            if resolved in seen or resolved.name == "bot.py":
+                continue
+            seen.add(resolved)
+            try:
+                text = resolved.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "def check_cookies(" in text and "def extract_info(" in text:
+                spec = importlib.util.spec_from_file_location("nf_checker_runtime", resolved)
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+
+    raise FileNotFoundError(
+        "Checker module not found. Commit your original checker .py file next to bot.py."
+    )
+
+
+nf = _load_checker_module()
+sys.modules["nf_checker_orig"] = nf
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID = int(os.getenv("API_ID", "0") or "0")
