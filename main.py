@@ -1,3 +1,90 @@
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Iterable
+
+
+MEMBERSHIP_FOLDERS: dict[str, tuple[str, ...]] = {
+    "netflix": ("Premium", "Standard", "Basic", "Free"),
+    "spotify": ("Premium", "Family", "Duo", "Free"),
+    "prime": ("Paid", "Free", "Unknown"),
+    "youtube": ("Premium", "Family", "Student", "Free"),
+    "claude": ("Max", "Team", "Pro", "Free"),
+    "chatgpt": ("Pro", "Team", "Plus", "Free"),
+    "xbox": ("GamePass", "Minecraft", "Standard"),
+    "fortnite": ("OG_Skins", "Exclusive_Skins", "1K_VBucks", "100Plus", "50Plus", "10Plus", "Standard"),
+}
+
+
+def has_valid_cookie_file(path: str | Path, required_names: Iterable[str] = ()) -> bool:
+    p = Path(path)
+    if not p.is_file():
+        return False
+    try:
+        raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        return False
+    if not raw:
+        return False
+
+    # Reject HTML error pages or obvious non-cookie junk
+    lower = raw.lower()
+    if lower.startswith(("<!doctype html", "<html")) and "\t" not in raw and "netflixid" not in lower:
+        return False
+
+    # Netscape tab-separated lines
+    has_ns = any(
+        len(line.lstrip("#HttpOnly_").split("\t")) >= 7
+        for line in raw.splitlines()
+        if line.strip() and not line.strip().startswith("#") or line.strip().startswith("#HttpOnly_")
+    )
+    has_json_or_kv = ("{" in raw and '"value"' in raw) or ("=" in raw and ";" in raw)
+    if not (has_ns or has_json_or_kv):
+        return False
+
+    req = [r.lower() for r in required_names if r]
+    if req:
+        return any(name in lower for name in req)
+    return True
+
+
+def resolve_membership_dir(out_dir: Path, service: str, plan_or_tier: str) -> Path:
+    svc = service.strip().lower()
+    allowed = MEMBERSHIP_FOLDERS.get(svc, ())
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (plan_or_tier or "Standard").strip()) or "Standard"
+
+    matched = next((folder for folder in allowed if folder.lower() == cleaned.lower()), None)
+    folder_name = matched or cleaned
+    target = out_dir / folder_name
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def write_verified_hit(
+    out_dir: Path,
+    service: str,
+    plan_or_tier: str,
+    filename: str,
+    capture_content: str,
+    cookie_text: str,
+    summary_line: str,
+    all_hits_name: str,
+) -> Path | None:
+    if not cookie_text or not cookie_text.strip():
+        return None
+    if "netflix" in service.lower() and "netflixid" not in cookie_text.lower():
+        return None
+
+    target_dir = resolve_membership_dir(out_dir, service, plan_or_tier)
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(filename).stem)[:32] or "hit"
+    hit_file = target_dir / f"{safe_stem}.txt"
+    hit_file.write_text(capture_content, encoding="utf-8")
+
+    with open(out_dir / all_hits_name, "a", encoding="utf-8") as mf:
+        mf.write(summary_line.rstrip() + "\n")
+    return hit_file
 # language: Python, file: blfn.py, target: Render Singapore (1 CPU / 2 GB RAM), Python 3.10+
 from __future__ import annotations
 import base64
