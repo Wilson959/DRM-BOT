@@ -435,8 +435,7 @@ def check_proxy_file_live(
                 if ok:
                     live_proxies.append(p)
                     if live_fh:
-                        live_fh.write(p + "
-")
+                        live_fh.write(p + "\n")
                         live_fh.flush()
                 else:
                     dead_count += 1
@@ -446,11 +445,8 @@ def check_proxy_file_live(
 
     # Rewrite proxy.txt so only verified live handles remain
     if Path(path).resolve() == Path(proxy_file).resolve() or write_results:
-        header = "# BOULIZ Live Proxies (verified)
-"
-        content = header + ("
-".join(live_proxies) + "
-" if live_proxies else "")
+        header = "# BOULIZ Live Proxies (verified)\n"
+        content = header + ("\n".join(live_proxies) + "\n" if live_proxies else "")
         write_text_file_safely(proxy_file, content)
 
     with LIVE_PROXY_LOCK:
@@ -1244,7 +1240,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "/accounts — browse /vault/hits with Back & Next\n"
         "/stats — ping, CPM, compute & vault counts\n"
-        "/zip — latest hits archive\n"/proxies — test proxy.txt & keep live only\n"
+        "/zip — latest hits archive\n"
+        "/proxies — test proxy.txt & keep live only\n"
         "/auth — authenticate developer API_ID & API_HASH",
         parse_mode=ParseMode.HTML,
     )
