@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY nf_checker_orig.py bot.py ./
+COPY *.py ./
 
 RUN mkdir -p /app/uploads /app/work /var/data/nf_store
 
