@@ -65,13 +65,51 @@ TARGET_LANGUAGE = os.getenv("TARGET_LANGUAGE", "te").strip()
 # Custom transcript/translation injection through the API is Enterprise-only; no OpenAI is used.
 KEY_STORE_PATH = Path(os.getenv("KEY_STORE_PATH", "/var/data/elevenlabs_keys.db"))
 KEY_STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
+# Prefer an explicitly supplied secret. Otherwise load/create a persistent key
+# beside the SQLite vault so Render restarts do not rotate the encryption key.
+KEY_ENCRYPTION_KEY_FILE = Path(
+    os.getenv("KEY_ENCRYPTION_KEY_FILE", str(KEY_STORE_PATH.with_name(".elevenlabs_fernet.key")))
+)
 KEY_ENCRYPTION_KEY = os.getenv("KEY_ENCRYPTION_KEY", "").strip()
 if not KEY_ENCRYPTION_KEY:
-    raise RuntimeError("KEY_ENCRYPTION_KEY is required. Generate with: python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'")
+    if KEY_ENCRYPTION_KEY_FILE.exists():
+        KEY_ENCRYPTION_KEY = KEY_ENCRYPTION_KEY_FILE.read_text(encoding="utf-8").strip()
+    else:
+        # Never silently replace a key when encrypted API-key rows already exist.
+        if KEY_STORE_PATH.exists() and KEY_STORE_PATH.stat().st_size:
+            try:
+                with sqlite3.connect(f"file:{KEY_STORE_PATH}?mode=ro", uri=True, timeout=5) as _db:
+                    _tables = {row[0] for row in _db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    _has_saved_keys = (
+                        "api_keys" in _tables
+                        and _db.execute("SELECT 1 FROM api_keys LIMIT 1").fetchone() is not None
+                    )
+            except sqlite3.Error:
+                _has_saved_keys = False
+            if _has_saved_keys:
+                raise RuntimeError(
+                    "Encrypted ElevenLabs keys already exist, but the encryption key is missing. "
+                    "Restore the original KEY_ENCRYPTION_KEY; do not generate a replacement."
+                )
+        KEY_ENCRYPTION_KEY = Fernet.generate_key().decode("ascii")
+        KEY_ENCRYPTION_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(KEY_ENCRYPTION_KEY_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as _key_file:
+                _key_file.write(KEY_ENCRYPTION_KEY + "\n")
+                _key_file.flush()
+                os.fsync(_key_file.fileno())
+        except FileExistsError:
+            # Another worker may have created it during startup; use that exact key.
+            KEY_ENCRYPTION_KEY = KEY_ENCRYPTION_KEY_FILE.read_text(encoding="utf-8").strip()
+        log.info("Generated persistent Fernet key at %s; back it up securely.", KEY_ENCRYPTION_KEY_FILE)
 try:
-    KEY_CIPHER = Fernet(KEY_ENCRYPTION_KEY.encode())
+    KEY_CIPHER = Fernet(KEY_ENCRYPTION_KEY.encode("ascii"))
 except Exception as exc:
-    raise RuntimeError("KEY_ENCRYPTION_KEY must be a valid Fernet key.") from exc
+    raise RuntimeError(
+        "Encryption key is invalid. Set KEY_ENCRYPTION_KEY to a valid Fernet key "
+        "or remove the malformed key file only if no encrypted keys are stored."
+    ) from exc
 ACTIVE_API_KEY: contextvars.ContextVar[str] = contextvars.ContextVar("active_elevenlabs_api_key", default="")
 POLL_INTERVAL_SECONDS = max(3, int(os.getenv("POLL_INTERVAL_SECONDS", "8")))
 MAX_CONCURRENT_JOBS = max(1, int(os.getenv("MAX_CONCURRENT_JOBS", "2")))
