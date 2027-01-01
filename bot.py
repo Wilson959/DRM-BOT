@@ -1,39 +1,42 @@
-#!/usr/bin/env python3
-"""
-Axiom ElevenLabs Telugu Dubbing Bot
-- Telegram long polling (run exactly one instance)
-- ElevenLabs Dubbing API v2.5 only; source language auto-detected
-- Telugu target (te); automatic speaker/voice handling by ElevenLabs
-- Downloads the lossless dubbed audio and replaces the source audio with FFmpeg
-- Original video stream is stream-copied (no video re-encoding)
-- Live Telegram progress: transfer speed, ETA, and current stage
+"""Automatic source-language -> Telugu Telegram video dubbing bot using ElevenLabs Dubbing v2.5.
 
-No external translation model is used. Dubbing v2.5 controls translation and voice
-adaptation. Its public API does not expose a free-form style prompt for arbitrary
-Tollywood joke substitutions or guaranteed word-level lip-sync.
-"""
+The Dubbing API performs multilingual transcription/translation, speaker-aware
+voice preservation/cloning, and dialogue timing. No fixed ELEVENLABS_VOICE_ID,
+Whisper model, manual segment TTS, or hand-built speaker map is required.
 
+Use only media and voices you own or are authorized to process.
+"""
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import math
+import json
+import mimetypes
 import os
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
-import uuid
-from dataclasses import dataclass, field
+import sqlite3
+import contextvars
+import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import Awaitable, Callable
+from telegram.error import Conflict, TelegramError
+from urllib.parse import urlparse
 
-import requests
+import aiohttp
 from dotenv import load_dotenv
+from cryptography.fernet import Fernet, InvalidToken
+
+# Load local .env before importing CBGram so CBGRAM_RUST_CORE is honored.
+load_dotenv()
+
+try:
+    from cbgram import Client as CBGramClient
+except ImportError:
+    CBGramClient = None
 from telegram import Update
-from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -41,574 +44,885 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-from requests_toolbelt.multipart.encoder import MultipartEncoder, MultipartEncoderMonitor
 
-load_dotenv()
-
-# ------------------------------ Configuration ------------------------------
-
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
-ELEVENLABS_BASE_URL = os.getenv(
-    "ELEVENLABS_BASE_URL", "https://api.elevenlabs.io"
-).rstrip("/")
-DUBBING_MODEL = os.getenv("DUBBING_MODEL", "dubbing_v2.5").strip()
-TARGET_LANGUAGE = os.getenv("TARGET_LANGUAGE", "te").strip()
-WORK_DIR = Path(os.getenv("WORK_DIR", "/app/data/jobs"))
-MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
-PROJECT_POLL_SECONDS = float(os.getenv("PROJECT_POLL_SECONDS", "5"))
-LANGUAGE_POLL_SECONDS = float(os.getenv("LANGUAGE_POLL_SECONDS", "8"))
-MAX_JOB_SECONDS = int(os.getenv("MAX_JOB_SECONDS", "14400"))
-MAX_CONCURRENT_JOBS = max(1, int(os.getenv("MAX_CONCURRENT_JOBS", "1")))
-PROGRESS_UPDATE_SECONDS = float(os.getenv("PROGRESS_UPDATE_SECONDS", "3"))
-TELEGRAM_API_BASE = "https://api.telegram.org"
-
-if not BOT_TOKEN:
-    raise RuntimeError("TELEGRAM_BOT_TOKEN is missing.")
-if not ELEVENLABS_API_KEY:
-    raise RuntimeError("ELEVENLABS_API_KEY is missing.")
-
-WORK_DIR.mkdir(parents=True, exist_ok=True)
+BUILD_VERSION = "2027-01-01-axiom-keypool-v4"
 
 logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
-log = logging.getLogger("axiom-dub")
+log = logging.getLogger("ta-te-dubber")
+
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+CBGRAM_API_ID = (os.getenv("CBGRAM_API_ID") or os.getenv("API_ID") or "").strip()
+CBGRAM_API_HASH = (os.getenv("CBGRAM_API_HASH") or os.getenv("API_HASH") or "").strip()
+CBGRAM_ENABLED = bool(CBGRAM_API_ID and CBGRAM_API_HASH)
+cbgram_client = None
+ELEVENLABS_BASE_URL = os.getenv("ELEVENLABS_BASE_URL", "https://api.elevenlabs.io").rstrip("/")
+DUBBING_MODEL = os.getenv("DUBBING_MODEL", "dubbing_v2.5").strip()
+TARGET_LANGUAGE = os.getenv("TARGET_LANGUAGE", "te").strip()
+# Dubbing v2.5 automatically clones speaker identity and preserves emotion/full mix.
+# Custom transcript/translation injection through the API is Enterprise-only; no OpenAI is used.
+KEY_STORE_PATH = Path(os.getenv("KEY_STORE_PATH", "/var/data/elevenlabs_keys.db"))
+KEY_STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
+KEY_ENCRYPTION_KEY = os.getenv("KEY_ENCRYPTION_KEY", "").strip()
+if not KEY_ENCRYPTION_KEY:
+    raise RuntimeError("KEY_ENCRYPTION_KEY is required. Generate with: python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'")
+try:
+    KEY_CIPHER = Fernet(KEY_ENCRYPTION_KEY.encode())
+except Exception as exc:
+    raise RuntimeError("KEY_ENCRYPTION_KEY must be a valid Fernet key.") from exc
+ACTIVE_API_KEY: contextvars.ContextVar[str] = contextvars.ContextVar("active_elevenlabs_api_key", default="")
+POLL_INTERVAL_SECONDS = max(3, int(os.getenv("POLL_INTERVAL_SECONDS", "8")))
+MAX_CONCURRENT_JOBS = max(1, int(os.getenv("MAX_CONCURRENT_JOBS", "2")))
+JOB_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+BOT_MODE = os.getenv("BOT_MODE", "webhook").strip().lower()
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip().rstrip("/")
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "telegram-webhook").strip().strip("/")
+WEBHOOK_SECRET_TOKEN = os.getenv("WEBHOOK_SECRET_TOKEN", "").strip()
+PORT = int(os.getenv("PORT", "10000"))
+MAX_JOB_WAIT_SECONDS = max(300, int(os.getenv("MAX_JOB_WAIT_SECONDS", "14400")))
+MAX_VIDEO_MB = int(os.getenv("MAX_VIDEO_MB", "1800" if CBGRAM_ENABLED else "20"))
+MAX_DURATION_SECONDS = int(os.getenv("MAX_DURATION_SECONDS", "10800"))
+TELEGRAM_UPLOAD_LIMIT_MB = int(os.getenv("TELEGRAM_UPLOAD_LIMIT_MB", "1900" if CBGRAM_ENABLED else "45"))
+KEY_ADMIN_IDS = {int(x.strip()) for x in os.getenv("KEY_ADMIN_IDS", "").split(",") if x.strip().isdigit()}
+ALLOWED_USER_IDS = {
+    int(x.strip()) for x in os.getenv("ALLOWED_USER_IDS", "").split(",")
+    if x.strip().isdigit()
+}
+TEMP_ROOT = Path(os.getenv("TEMP_DIR", "/tmp/ta_te_dubber"))
+TEMP_ROOT.mkdir(parents=True, exist_ok=True)
+
+if not BOT_TOKEN:
+    raise RuntimeError("TELEGRAM_BOT_TOKEN is required.")
+if bool(CBGRAM_API_ID) != bool(CBGRAM_API_HASH):
+    raise RuntimeError("Set both CBGRAM_API_ID and CBGRAM_API_HASH, or leave both empty.")
+if CBGRAM_ENABLED and CBGramClient is None:
+    raise RuntimeError("CBGram credentials are set but cbgram is not installed. Add cbgram to requirements.txt.")
+if DUBBING_MODEL not in {"dubbing_v2.5", "dubbing_v2", "dubbing_v1"}:
+    raise RuntimeError("DUBBING_MODEL must be dubbing_v2.5, dubbing_v2, or dubbing_v1.")
+for binary in ("ffmpeg", "ffprobe"):
+    if not shutil.which(binary):
+        raise RuntimeError(f"{binary} is not installed or not on PATH.")
+
+class ElevenLabsAPIError(RuntimeError):
+    def __init__(self, status: int, detail: str):
+        self.status = status
+        self.detail = detail
+        super().__init__(f"ElevenLabs API error {status}: {detail}")
 
 
-# ------------------------------ Progress state ------------------------------
-
-@dataclass
-class TransferState:
-    stage: str = "Starting"
-    transferred: int = 0
-    total: Optional[int] = None
-    started_at: float = field(default_factory=time.monotonic)
-    speed_bps: float = 0.0
-    eta_seconds: Optional[float] = None
-    detail: str = ""
-    lock: threading.Lock = field(default_factory=threading.Lock)
-
-    def update(self, transferred: int, total: Optional[int] = None) -> None:
-        now = time.monotonic()
-        with self.lock:
-            elapsed = max(now - self.started_at, 0.001)
-            delta = max(transferred - self.transferred, 0)
-            # Smoothed speed avoids wildly fluctuating Telegram status text.
-            instant = delta / max(now - getattr(self, "_last_tick", self.started_at), 0.001)
-            previous = self.speed_bps
-            self.speed_bps = instant if previous <= 0 else (0.35 * instant + 0.65 * previous)
-            self.transferred = transferred
-            if total is not None and total > 0:
-                self.total = total
-                remaining = max(total - transferred, 0)
-                self.eta_seconds = remaining / self.speed_bps if self.speed_bps > 1 else None
-            self._last_tick = now
-
-    def snapshot(self) -> dict[str, Any]:
-        with self.lock:
-            return {
-                "stage": self.stage,
-                "transferred": self.transferred,
-                "total": self.total,
-                "speed_bps": self.speed_bps,
-                "eta_seconds": self.eta_seconds,
-                "detail": self.detail,
-            }
+ProgressCallback = Callable[[str], Awaitable[None]]
+API_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=120, sock_connect=120, sock_read=1800)
 
 
-def human_bytes(value: Optional[float]) -> str:
-    if value is None:
-        return "—"
-    units = ("B", "KB", "MB", "GB", "TB")
-    amount = float(value)
-    for unit in units:
-        if amount < 1024 or unit == units[-1]:
-            return f"{amount:.1f} {unit}"
-        amount /= 1024
-    return f"{amount:.1f} TB"
-
-
-def human_time(seconds: Optional[float]) -> str:
-    if seconds is None or not math.isfinite(seconds):
-        return "calculating…"
-    seconds = max(0, int(seconds))
-    if seconds < 60:
-        return f"{seconds}s"
-    if seconds < 3600:
-        return f"{seconds // 60}m {seconds % 60}s"
-    return f"{seconds // 3600}h {(seconds % 3600) // 60}m"
-
-
-def progress_bar(done: int, total: Optional[int], width: int = 12) -> str:
-    if not total or total <= 0:
-        return "░" * width
-    ratio = min(1.0, max(0.0, done / total))
-    filled = int(ratio * width)
-    return "█" * filled + "░" * (width - filled)
-
-
-def transfer_text(state: TransferState) -> str:
-    s = state.snapshot()
-    pct = (100 * s["transferred"] / s["total"]) if s["total"] else None
-    percent = f"{pct:.1f}%" if pct is not None else "—"
-    return (
-        f"{s['stage']}\n"
-        f"{progress_bar(s['transferred'], s['total'])} {percent}\n"
-        f"Transferred: {human_bytes(s['transferred'])}"
-        + (f" / {human_bytes(s['total'])}" if s["total"] else "")
-        + f"\nSpeed: {human_bytes(s['speed_bps'])}/s"
-        + f"\nETA: {human_time(s['eta_seconds'])}"
-        + (f"\n{s['detail']}" if s["detail"] else "")
-    )
-
-
-# ------------------------------ HTTP helpers ------------------------------
-
-def eleven_headers() -> dict[str, str]:
-    return {"xi-api-key": ELEVENLABS_API_KEY}
-
-
-def api_json(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-    url = f"{ELEVENLABS_BASE_URL}{path}"
-    response = requests.request(
-        method,
-        url,
-        headers={**eleven_headers(), **kwargs.pop("headers", {})},
-        timeout=(30, 180),
-        **kwargs,
-    )
-    if not response.ok:
-        try:
-            payload = response.json()
-        except Exception:
-            payload = response.text[:2000]
-        raise RuntimeError(
-            f"ElevenLabs API {response.status_code}: "
-            f"{json.dumps(payload, ensure_ascii=False) if isinstance(payload, dict) else payload}"
-        )
-    if not response.content:
-        return {}
-    return response.json()
-
-
-def create_dubbing_project(
-    source_path: Path, state: TransferState, reference: str
-) -> dict[str, Any]:
-    """
-    Creates a v2.5 project and queues Telugu as its first language target.
-    source_language is deliberately omitted so ElevenLabs auto-detects it.
-    """
-    state.stage = "Uploading video to ElevenLabs"
-    state.transferred = 0
-    state.total = source_path.stat().st_size
-    state.speed_bps = 0
-    state.eta_seconds = None
-    state.started_at = time.monotonic()
-
-    fields = {
-        "model_id": DUBBING_MODEL,
-        "target_language": TARGET_LANGUAGE,
-        "reference": reference[:500],
-    }
-    with source_path.open("rb") as media:
-        encoder = MultipartEncoder(
-            fields={
-                **fields,
-                "file": (source_path.name, media, "application/octet-stream"),
-            }
-        )
-
-        def on_upload(monitor: MultipartEncoderMonitor) -> None:
-            state.update(monitor.bytes_read, monitor.len)
-
-        monitor = MultipartEncoderMonitor(encoder, on_upload)
-        response = requests.post(
-            f"{ELEVENLABS_BASE_URL}/v1/dubbing/project",
-            headers={
-                **eleven_headers(),
-                "Content-Type": monitor.content_type,
-            },
-            data=monitor,
-            timeout=(60, 1800),
-        )
-    if not response.ok:
-        try:
-            detail = response.json()
-        except Exception:
-            detail = response.text[:2000]
-        raise RuntimeError(f"ElevenLabs create project failed ({response.status_code}): {detail}")
-    return response.json()
-
-
-def get_project(project_id: str) -> dict[str, Any]:
-    return api_json("GET", f"/v1/dubbing/project/{project_id}")
-
-
-def create_language_target(project_id: str) -> dict[str, Any]:
-    return api_json(
-        "POST",
-        f"/v1/dubbing/project/{project_id}/language",
-        data={"target_language": TARGET_LANGUAGE},
-    )
-
-
-def get_language(project_id: str, language_id: str) -> dict[str, Any]:
-    return api_json(
-        "GET", f"/v1/dubbing/project/{project_id}/language/{language_id}"
-    )
-
-
-def download_signed_audio(url: str, output_path: Path, state: TransferState) -> None:
-    state.stage = "Downloading dubbed lossless audio"
-    state.transferred = 0
-    state.total = None
-    state.speed_bps = 0
-    state.eta_seconds = None
-    state.started_at = time.monotonic()
-
-    with requests.get(url, stream=True, timeout=(30, 600)) as response:
-        response.raise_for_status()
-        total = int(response.headers.get("Content-Length", "0")) or None
-        state.total = total
-        written = 0
-        with output_path.open("wb") as output:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if not chunk:
-                    continue
-                output.write(chunk)
-                written += len(chunk)
-                state.update(written, total)
-
-
-# ------------------------------ Media processing ------------------------------
-
-def probe_duration(path: Path) -> Optional[float]:
-    command = [
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
-    ]
-    try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=60, check=True)
-        return float(result.stdout.strip())
-    except Exception:
-        return None
-
-
-def mux_replacing_audio(source_video: Path, dubbed_audio: Path, output_video: Path) -> None:
-    """
-    Copies the original video bitstream without re-encoding and maps only the
-    dubbed audio. This preserves original video quality; audio is encoded AAC
-    for broad MP4 compatibility.
-    """
-    command = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-        "-i", str(source_video),
-        "-i", str(dubbed_audio),
-        "-map", "0:v:0",
-        "-map", "1:a:0",
-        "-map_metadata", "0",
-        "-map_chapters", "0",
-        "-c:v", "copy",
-        "-c:a", "aac",
-        "-b:a", os.getenv("OUTPUT_AUDIO_BITRATE", "256k"),
-        "-movflags", "+faststart",
-        "-shortest",
-        str(output_video),
-    ]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=MAX_JOB_SECONDS)
-    if result.returncode != 0:
-        raise RuntimeError(f"FFmpeg mux failed: {(result.stderr or '')[-2500:]}")
-    if not output_video.exists() or output_video.stat().st_size == 0:
-        raise RuntimeError("FFmpeg produced an empty output file.")
-
-
-# ------------------------------ Telegram progress ------------------------------
-
-async def progress_ticker(
-    message,
-    state: TransferState,
-    stop_event: asyncio.Event,
-    extra: Optional[dict[str, str]] = None,
-) -> None:
-    last_text = ""
-    while not stop_event.is_set():
-        text = transfer_text(state)
-        if extra:
-            text += "\n\n" + "\n".join(f"{k}: {v}" for k, v in extra.items())
-        if text != last_text:
-            try:
-                await message.edit_text(text)
-            except Exception as exc:
-                # Telegram raises "message is not modified" for identical content.
-                if "not modified" not in str(exc).lower():
-                    log.debug("Progress edit failed: %s", exc)
-            last_text = text
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=PROGRESS_UPDATE_SECONDS)
-        except asyncio.TimeoutError:
-            pass
-
-
-async def run_blocking_progress(
-    message, state: TransferState, func, *args
-):
-    stop = asyncio.Event()
-    ticker = asyncio.create_task(progress_ticker(message, state, stop))
-    try:
-        return await asyncio.to_thread(func, *args)
-    finally:
-        stop.set()
-        await ticker
-
-
-# ------------------------------ Job pipeline ------------------------------
-
-async def process_video(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    media_file_id: str,
-    original_name: str,
-    file_size: Optional[int],
-) -> None:
-    chat_id = update.effective_chat.id
-    status = await update.effective_message.reply_text(
-        "⚡ Axiom is warming up the dubbing pipeline…"
-    )
-    if file_size and file_size > MAX_UPLOAD_MB * 1024 * 1024:
-        await status.edit_text(
-            f"File is larger than configured limit ({MAX_UPLOAD_MB} MB)."
+async def post_init(application: Application) -> None:
+    """Start the optional MTProto transfer client once per Render instance."""
+    global cbgram_client
+    if not CBGRAM_ENABLED:
+        log.warning(
+            "CBGram transfers are disabled; using Telegram Bot API fallback. "
+            "For larger files configure CBGRAM_API_ID and CBGRAM_API_HASH."
         )
         return
+    cbgram_client = CBGramClient(
+        "telugu_dubber_transfer",
+        api_id=int(CBGRAM_API_ID),
+        api_hash=CBGRAM_API_HASH,
+        bot_token=BOT_TOKEN,
+        in_memory=True,
+    )
+    await cbgram_client.start()
+    log.info("CBGram MTProto transfer client started; Rust core enabled=%s", os.getenv("CBGRAM_RUST_CORE", "1"))
 
-    job_id = uuid.uuid4().hex[:12]
-    job_dir = Path(tempfile.mkdtemp(prefix=f"{job_id}_", dir=WORK_DIR))
-    safe_name = Path(original_name).name
-    if not safe_name:
-        safe_name = "input_video.mp4"
-    source_path = job_dir / safe_name
-    audio_path = job_dir / "telugu_dub.flac"
-    output_path = job_dir / f"{Path(safe_name).stem}_TELUGU_DUB.mp4"
 
-    state = TransferState(stage="Downloading video from Telegram")
-    stop = asyncio.Event()
-    ticker = asyncio.create_task(progress_ticker(status, state, stop))
+async def post_shutdown(application: Application) -> None:
+    global cbgram_client
+    if cbgram_client is not None:
+        try:
+            await cbgram_client.stop()
+        finally:
+            cbgram_client = None
 
-    try:
-        tg_file = await context.bot.get_file(media_file_id)
-        file_url = tg_file.file_path
-        if not file_url.startswith("https://"):
-            file_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_url}"
 
-        def telegram_download() -> None:
-            with requests.get(file_url, stream=True, timeout=(30, 600)) as response:
-                response.raise_for_status()
-                total = int(response.headers.get("Content-Length", "0")) or file_size
-                state.total = total
-                written = 0
-                with source_path.open("wb") as output:
-                    for chunk in response.iter_content(1024 * 1024):
-                        if chunk:
-                            output.write(chunk)
-                            written += len(chunk)
-                            state.update(written, total)
+def run_cmd(args: list[str], timeout: int = 3600) -> None:
+    proc = subprocess.run(
+        args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, timeout=timeout,
+    )
+    if proc.returncode:
+        tail = (proc.stderr or proc.stdout)[-5000:]
+        raise RuntimeError(f"FFmpeg command failed ({proc.returncode}).\n{tail}")
 
-        await asyncio.to_thread(telegram_download)
-        stop.set()
-        await ticker
 
-        duration = probe_duration(source_path)
-        log.info("Job %s downloaded: %s (%s sec)", job_id, source_path, duration)
-
-        state = TransferState(stage="Uploading video to ElevenLabs")
-        project = await run_blocking_progress(
-            status, state, create_dubbing_project, source_path, state, f"Telegram job {job_id}"
+def probe_media(path: Path) -> dict:
+    import json
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "format=duration:stream=codec_type,width,height", "-of", "json", str(path)],
+        capture_output=True, text=True, timeout=90,
+    )
+    if proc.returncode:
+        raise RuntimeError("Could not inspect the uploaded video with ffprobe.")
+    data = json.loads(proc.stdout or "{}")
+    duration = float(data.get("format", {}).get("duration") or 0)
+    streams = data.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not video:
+        raise RuntimeError("The uploaded file does not contain a video stream.")
+    if duration <= 0:
+        raise RuntimeError("The video duration could not be detected.")
+    if duration > MAX_DURATION_SECONDS:
+        raise RuntimeError(
+            f"Video is {duration / 60:.1f} minutes; configured limit is "
+            f"{MAX_DURATION_SECONDS / 60:.0f} minutes."
         )
+    return {"duration": duration, "width": video.get("width"), "height": video.get("height"), "has_audio": any(s.get("codec_type") == "audio" for s in streams)}
+
+
+def api_headers() -> dict[str, str]:
+    key = ACTIVE_API_KEY.get()
+    if not key:
+        raise RuntimeError("No active ElevenLabs API key selected. Add one with /addkey in Telegram.")
+    return {"xi-api-key": key, "Accept": "application/json"}
+
+
+class KeyPool:
+    """Encrypted SQLite key vault. Keys are never written to logs or plaintext files."""
+    def __init__(self, path: Path):
+        self.path = path
+        with sqlite3.connect(self.path) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, secret BLOB NOT NULL, tier TEXT, used INTEGER, limit_value INTEGER, remaining INTEGER, status TEXT NOT NULL DEFAULT 'active', added_at INTEGER NOT NULL)")
+            db.commit()
+
+    def add(self, key: str, subscription: dict) -> int:
+        encrypted = KEY_CIPHER.encrypt(key.encode())
+        used, limit_value, remaining, tier = quota_values(subscription)
+        with sqlite3.connect(self.path) as db:
+            cur = db.execute("INSERT INTO api_keys(label,secret,tier,used,limit_value,remaining,status,added_at) VALUES(?,?,?,?,?,?,?,?)",
+                (f"Key-{int(time.time())}", encrypted, tier, used, limit_value, remaining, "active", int(time.time())))
+            db.commit()
+            return int(cur.lastrowid)
+
+    def rows(self, include_zero: bool = False) -> list[dict]:
+        with sqlite3.connect(self.path) as db:
+            db.row_factory = sqlite3.Row
+            query = "SELECT * FROM api_keys" if include_zero else "SELECT * FROM api_keys WHERE status='active' AND remaining>0"
+            records = [dict(r) for r in db.execute(query).fetchall()]
+        for row in records:
+            try:
+                row["api_key"] = KEY_CIPHER.decrypt(row["secret"]).decode()
+            except (InvalidToken, Exception):
+                row["api_key"] = ""
+        return [r for r in records if r.get("api_key")]
+
+    def update_quota(self, key_id: int, subscription: dict) -> int:
+        used, limit_value, remaining, tier = quota_values(subscription)
+        with sqlite3.connect(self.path) as db:
+            if remaining <= 0:
+                db.execute("DELETE FROM api_keys WHERE id=?", (key_id,))
+            else:
+                db.execute("UPDATE api_keys SET tier=?,used=?,limit_value=?,remaining=?,status='active' WHERE id=?",
+                           (tier, used, limit_value, remaining, key_id))
+            db.commit()
+        return remaining
+
+    def remove(self, key_id: int) -> bool:
+        with sqlite3.connect(self.path) as db:
+            cur = db.execute("DELETE FROM api_keys WHERE id=?", (key_id,))
+            db.commit()
+            return cur.rowcount > 0
+
+
+def quota_values(data: dict) -> tuple[int, int, int, str]:
+    """Use explicit credit fields when present; otherwise expose subscription quota units."""
+    def number(value: object) -> int:
+        if value is None:
+            return 0
+        if isinstance(value, str):
+            value = value.replace(",", "").strip()
+        return int(value)
+    tier = str(data.get("tier") or "unknown")
+    used = number(data.get("credits_used", data.get("character_count", 0)))
+    limit_value = number(data.get("credit_limit", data.get("character_limit", 0)))
+    direct = data.get("credits_remaining", data.get("remaining_credits"))
+    remaining = number(direct) if direct is not None else max(0, limit_value - used)
+    return used, limit_value, remaining, tier
+
+
+KEY_POOL = KeyPool(KEY_STORE_PATH)
+
+
+async def fetch_subscription(api_key: str) -> dict:
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(f"{ELEVENLABS_BASE_URL}/v1/user/subscription", headers={"xi-api-key": api_key, "Accept": "application/json"}) as resp:
+            raw = await resp.text()
+            if resp.status >= 400:
+                raise RuntimeError(f"ElevenLabs key validation failed ({resp.status}): {raw[:500]}")
+            return json.loads(raw or "{}")
+
+
+async def refresh_key_pool() -> list[dict]:
+    refreshed = []
+    for row in KEY_POOL.rows():
+        try:
+            sub = await fetch_subscription(row["api_key"])
+            remaining = KEY_POOL.update_quota(row["id"], sub)
+            if remaining > 0:
+                row.update({"remaining": remaining, "tier": sub.get("tier", row.get("tier", "unknown"))})
+                refreshed.append(row)
+        except Exception as exc:
+            log.warning("Could not refresh an ElevenLabs key's quota: %s", exc)
+    return sorted(refreshed, key=lambda item: item.get("remaining", 0), reverse=True)
+
+
+async def read_api_response(resp: aiohttp.ClientResponse) -> dict:
+    raw = await resp.text()
+    if resp.status >= 400:
+        try:
+            import json
+            parsed = json.loads(raw)
+            detail = parsed.get("detail") or parsed.get("message") or parsed
+        except Exception:
+            detail = raw[:2500]
+        raise ElevenLabsAPIError(resp.status, str(detail))
+    try:
+        import json
+        return json.loads(raw) if raw else {}
+    except Exception as exc:
+        raise RuntimeError(f"ElevenLabs returned invalid JSON: {raw[:1000]}") from exc
+
+
+async def create_dubbing_project(session: aiohttp.ClientSession, video_path: Path) -> dict:
+    """Create the source project only; source_language is omitted for auto-detection."""
+    form = aiohttp.FormData()
+    content_type = mimetypes.guess_type(video_path.name)[0] or "application/octet-stream"
+    form.add_field("model_id", DUBBING_MODEL)
+    form.add_field("reference", f"Native Telugu adaptation {int(time.time())}")
+    url = f"{ELEVENLABS_BASE_URL}/v1/dubbing/project"
+    with video_path.open("rb") as video_handle:
+        form.add_field("file", video_handle, filename=video_path.name, content_type=content_type)
+        async with session.post(url, headers=api_headers(), data=form) as resp:
+            return await read_api_response(resp)
+
+
+async def create_language_target(
+    session: aiohttp.ClientSession, project_id: str,
+) -> dict:
+    """Queue the Telugu target using the documented Dubbing v2.5 request fields."""
+    payload = {"target_language": TARGET_LANGUAGE}
+    url = f"{ELEVENLABS_BASE_URL}/v1/dubbing/project/{project_id}/language"
+    async with session.post(url, headers={**api_headers(), "Content-Type": "application/json"}, json=payload) as resp:
+        return await read_api_response(resp)
+
+
+async def get_language_target(
+    session: aiohttp.ClientSession, project_id: str, language_id: str
+) -> dict:
+    url = f"{ELEVENLABS_BASE_URL}/v1/dubbing/project/{project_id}/language/{language_id}"
+    async with session.get(url, headers=api_headers()) as resp:
+        return await read_api_response(resp)
+
+
+async def get_source_transcript(session: aiohttp.ClientSession, project_id: str) -> dict:
+    url = f"{ELEVENLABS_BASE_URL}/v1/dubbing/project/{project_id}/transcript"
+    async with session.get(url, headers=api_headers()) as resp:
+        return await read_api_response(resp)
+
+
+async def poll_project_ready(
+    session: aiohttp.ClientSession, project_id: str, progress: ProgressCallback
+) -> dict:
+    started = time.monotonic()
+    last = None
+    while True:
+        if time.monotonic() - started > MAX_JOB_WAIT_SECONDS:
+            raise TimeoutError(f"ElevenLabs source transcription timed out. Project ID: {project_id}")
+        url = f"{ELEVENLABS_BASE_URL}/v1/dubbing/project/{project_id}"
+        async with session.get(url, headers=api_headers()) as resp:
+            project = await read_api_response(resp)
+        status = str(project.get("status") or "unknown").lower()
+        if status == "ready":
+            return project
+        if status in {"failed", "rejected"}:
+            raise RuntimeError(f"ElevenLabs source preparation {status}: {project.get('error') or project}")
+        label = "🧠 Transcribing and detecting the original language…" if status in {"queued", "preparing"} else f"🧠 Source preparation: {status}"
+        if label != last:
+            await progress(label)
+            last = label
+        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+
+
+async def poll_language_ready(
+    session: aiohttp.ClientSession, project_id: str, language_id: str,
+    progress: ProgressCallback,
+) -> dict:
+    started = time.monotonic()
+    last = None
+    while True:
+        if time.monotonic() - started > MAX_JOB_WAIT_SECONDS:
+            raise TimeoutError(f"Telugu dubbing timed out. Project ID: {project_id}")
+        target = await get_language_target(session, project_id, language_id)
+        status = str(target.get("status") or "unknown").lower()
+        if status == "completed":
+            return target
+        if status in {"failed", "stale"}:
+            raise RuntimeError(f"Telugu dubbing {status}: {target.get('error') or target.get('warnings') or target}")
+        label = "🎙️ Generating Telugu performance · speaker voice matching and timing…" if status in {"queued", "processing"} else f"🎙️ Telugu dubbing status: {status}"
+        if label != last:
+            await progress(label)
+            last = label
+        await asyncio.sleep(POLL_INTERVAL_SECONDS)
+
+
+async def download_url(
+    session: aiohttp.ClientSession,
+    url: str,
+    destination: Path,
+    progress: ProgressCallback,
+    label: str,
+) -> None:
+    """Download signed ElevenLabs output URL and report real byte progress."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        raise RuntimeError(f"Refusing non-HTTPS {label} download URL.")
+    async with session.get(url) as resp:
+        if resp.status >= 400:
+            body = (await resp.text())[:1200]
+            raise RuntimeError(f"Could not download {label} ({resp.status}): {body}")
+        total = int(resp.headers.get("Content-Length") or 0)
+        downloaded = 0
+        last_update = time.monotonic()
+        with destination.open("wb") as out:
+            async for chunk in resp.content.iter_chunked(1024 * 1024):
+                out.write(chunk)
+                downloaded += len(chunk)
+                now = time.monotonic()
+                if now - last_update >= 2:
+                    if total:
+                        await progress(
+                            f"📥 Downloading {label}: {downloaded / total * 100:.1f}% "
+                            f"({downloaded / 1048576:.1f}/{total / 1048576:.1f} MB)"
+                        )
+                    else:
+                        await progress(f"📥 Downloading {label}: {downloaded / 1048576:.1f} MB")
+                    last_update = now
+        if destination.stat().st_size == 0:
+            raise RuntimeError(f"ElevenLabs returned an empty {label} file.")
+
+
+def mux_dubbed_audio(source_video: Path, dubbed_audio: Path, output: Path, keep_original_audio: bool = True) -> None:
+    """Copy the source video and retain its original audio as a selectable track."""
+    args = ["ffmpeg", "-y", "-i", str(source_video), "-i", str(dubbed_audio),
+            "-map", "0:v:0", "-map", "1:a:0"]
+    if keep_original_audio:
+        args += ["-map", "0:a:0?"]
+    args += ["-c:v", "copy", "-c:a:0", "aac", "-b:a:0", "256k", "-ar:a:0", "48000",
+             "-metadata:s:a:0", "title=Telugu Dub", "-metadata:s:a:0", "language=tel",
+             "-disposition:a:0", "default"]
+    if keep_original_audio:
+        args += ["-c:a:1", "copy", "-metadata:s:a:1", "title=Original Audio", "-disposition:a:1", "0"]
+    args += ["-map_metadata", "0", "-movflags", "+faststart", str(output)]
+    run_cmd(args, timeout=7200)
+
+
+
+def convert_vtt_to_srt(vtt_path: Path, srt_path: Path) -> bool:
+    if not vtt_path.exists() or vtt_path.stat().st_size == 0:
+        return False
+    try:
+        run_cmd(["ffmpeg", "-y", "-i", str(vtt_path), str(srt_path)], timeout=300)
+        return srt_path.exists() and srt_path.stat().st_size > 0
+    except Exception:
+        # Telegram can also deliver WebVTT directly if FFmpeg subtitle conversion fails.
+        return False
+
+
+async def process_video(
+    source: Path, work: Path, progress: ProgressCallback
+) -> tuple[Path, Path | None, dict]:
+    meta = await asyncio.to_thread(probe_media, source)
+    await progress(
+        f"📹 Video checked: {meta['width']}×{meta['height']} · {meta['duration'] / 60:.1f} min\n"
+        "🔎 Automatic language and speaker detection enabled"
+    )
+
+    async with aiohttp.ClientSession(timeout=API_TIMEOUT) as session:
+        await progress("🔐 Checking stored ElevenLabs accounts and available quota…")
+        candidates = await refresh_key_pool()
+        if not candidates:
+            raise RuntimeError("No healthy ElevenLabs keys with remaining quota. Send /addkey YOUR_API_KEY to add an account.")
+        project = None
+        last_error = None
+        required_credits = None
+        for candidate in candidates:
+            if required_credits is not None and int(candidate.get("remaining", 0)) < required_credits:
+                continue
+            ACTIVE_API_KEY.set(candidate["api_key"])
+            try:
+                await progress(f"🔑 Trying {candidate.get('tier','account')} account · reported remaining quota: {candidate.get('remaining',0):,}")
+                project = await create_dubbing_project(session, source)
+                break
+            except ElevenLabsAPIError as exc:
+                last_error = exc
+                # An insufficient-credit response means this account cannot start this job.
+                if exc.status in {400, 402, 403, 422, 429} and re.search(r"credit|quota|limit|balance", exc.detail, re.I):
+                    required_match = re.search(r"([\d,]+)\s+credits?\s+(?:are\s+)?required", exc.detail, re.I)
+                    if required_match:
+                        required_credits = int(required_match.group(1).replace(",", ""))
+                    log.warning("Selected ElevenLabs account cannot start this dubbing job; trying another stored account.")
+                    try:
+                        refreshed = await fetch_subscription(candidate["api_key"])
+                        KEY_POOL.update_quota(candidate["id"], refreshed)
+                    except Exception:
+                        pass
+                    continue
+                raise
+        if project is None:
+            raise RuntimeError(f"No stored account could start this dubbing job. Last API response: {last_error}")
         project_id = project.get("project_id")
         if not project_id:
             raise RuntimeError(f"ElevenLabs did not return project_id: {project}")
+        await progress(f"✅ Project created: {project_id}\n🧠 Waiting for source transcription and language detection…")
+        await poll_project_ready(session, project_id, progress)
 
-        language_ids = project.get("language_ids") or []
-        language_id = language_ids[0] if language_ids else None
+        transcript = await get_source_transcript(session, project_id)
+        detected_language = str(transcript.get("language") or project.get("source_language") or "unknown")
+        await progress(f"🌐 Original language detected: {detected_language} · Telugu target: te")
 
-        # Wait until ElevenLabs has finished preparing/transcribing the source.
-        started = time.monotonic()
-        while True:
-            if time.monotonic() - started > MAX_JOB_SECONDS:
-                raise TimeoutError("Timed out waiting for ElevenLabs project preparation.")
-            state = TransferState(stage="ElevenLabs: detecting speakers and preparing source")
-            project_status = await asyncio.to_thread(get_project, project_id)
-            phase = project_status.get("status", "unknown")
-            if phase == "ready":
-                break
-            if phase == "failed":
-                raise RuntimeError(f"ElevenLabs source preparation failed: {project_status.get('error')}")
-            await status.edit_text(
-                "🎬 ElevenLabs is detecting the source language, preparing speakers and audio.\n"
-                f"Project: `{project_id}`\nStatus: `{phase}`",
-                parse_mode="Markdown",
-            )
-            await asyncio.sleep(PROJECT_POLL_SECONDS)
-
+        # No third-party LLM is called. ElevenLabs Dubbing v2.5 supplies its own
+        # meaning-aware localization, automatic speaker cloning and full-mix preservation.
+        # Bespoke punchline rewrites/custom Telugu transcript injection require an Enterprise
+        # workspace API or a human-edited script; the public self-serve API cannot accept it.
+        await progress("🎭 Localizing Telugu dialogue with ElevenLabs Dubbing v2.5 · preserving speaker performance and full mix…")
+        target = await create_language_target(session, project_id)
+        human_adaptation_used = False
+        language_id = target.get("language_id")
         if not language_id:
-            language = await asyncio.to_thread(create_language_target, project_id)
-            language_id = language.get("language_id")
-        if not language_id:
-            raise RuntimeError("ElevenLabs did not return a Telugu language_id.")
-
-        # Poll the target; no fixed long sleep and no blocking event loop.
-        while True:
-            if time.monotonic() - started > MAX_JOB_SECONDS:
-                raise TimeoutError("Timed out waiting for Telugu dubbing.")
-            language = await asyncio.to_thread(get_language, project_id, language_id)
-            phase = language.get("status", "unknown")
-            if phase == "completed":
-                break
-            if phase == "failed":
-                raise RuntimeError(f"ElevenLabs dubbing failed: {language.get('error')}")
-            await status.edit_text(
-                "🗣️ Telugu dubbing in progress…\n"
-                f"Model: `{DUBBING_MODEL}`\n"
-                f"Target: `{TARGET_LANGUAGE}`\n"
-                f"Project: `{project_id}`\n"
-                f"Status: `{phase}`\n"
-                "ElevenLabs is handling speaker identity and timing.",
-                parse_mode="Markdown",
-            )
-            await asyncio.sleep(LANGUAGE_POLL_SECONDS)
-
-        # Signed output URLs expire; fetch a fresh language record before download.
-        language = await asyncio.to_thread(get_language, project_id, language_id)
-        outputs = language.get("outputs") or {}
+            raise RuntimeError(f"ElevenLabs did not return language_id: {target}")
+        target = await poll_language_ready(session, project_id, language_id, progress)
+        outputs = target.get("outputs") or {}
         audio_url = outputs.get("lossless_audio")
+        subtitles_url = outputs.get("subtitles")
         if not audio_url:
-            raise RuntimeError(
-                "ElevenLabs completed but did not return outputs.lossless_audio. "
-                f"Available output fields: {list(outputs.keys())}"
+            raise RuntimeError(f"Dub completed but no lossless_audio URL was returned: {target}")
+
+        dubbed_audio = work / "telugu_dubbed.flac"
+        await progress("⬇️ Telugu dub completed. Downloading synchronized audio mix…")
+        await download_url(session, audio_url, dubbed_audio, progress, "Telugu audio")
+        srt_path: Path | None = None
+        if subtitles_url:
+            vtt_path = work / "telugu_subtitles.vtt"
+            await download_url(session, subtitles_url, vtt_path, progress, "Telugu subtitles")
+            candidate = work / "telugu_subtitles.srt"
+            srt_path = candidate if await asyncio.to_thread(convert_vtt_to_srt, vtt_path, candidate) else vtt_path
+
+    output = work / "telugu_dubbed.mp4"
+    await progress("🎬 Muxing Telugu dub while preserving original video and original audio track…")
+    await asyncio.to_thread(mux_dubbed_audio, source, dubbed_audio, output, meta["has_audio"])
+    return output, srt_path, {
+        "project_id": project_id, "language_id": language_id,
+        "source_language": detected_language, "target_language": TARGET_LANGUAGE,
+        "human_adaptation": human_adaptation_used,
+        "translation_mode": "ElevenLabs native localization; custom script editing requires Enterprise API",
+        "original_audio_preserved": bool(meta["has_audio"]),
+        "warnings": target.get("warnings") or [],
+    }
+
+
+async def send_video_with_progress(
+    bot, chat_id: int, path: Path, caption: str, progress: ProgressCallback
+) -> None:
+    """Stream multipart upload to Telegram and report actual transfer speed."""
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo"
+    boundary = aiohttp.MultipartWriter("form-data")
+    for name, value in (("chat_id", str(chat_id)), ("caption", caption), ("supports_streaming", "true")):
+        part = aiohttp.payload.StringPayload(value)
+        part.set_content_disposition("form-data", name=name)
+        boundary.append_payload(part)
+
+    # AsyncIterablePayload is a concrete aiohttp payload implementation.
+    # Do not subclass abstract Payload: aiohttp 3.13 requires decode() too.
+    async def file_chunks():
+        sent = 0
+        last_update = time.monotonic()
+        last_bytes = 0
+        file_size = path.stat().st_size
+
+        with path.open("rb") as handle:
+            while True:
+                chunk = await asyncio.to_thread(handle.read, 1024 * 1024)
+                if not chunk:
+                    break
+                sent += len(chunk)
+                now = time.monotonic()
+                if now - last_update >= 2 or sent >= file_size:
+                    elapsed = max(0.001, now - last_update)
+                    speed = (sent - last_bytes) / elapsed / 1048576
+                    pct = sent * 100 / max(1, file_size)
+                    await progress(
+                        f"📤 Uploading dubbed MP4: {pct:.1f}% · {speed:.2f} MB/s"
+                    )
+                    last_update, last_bytes = now, sent
+                yield chunk
+
+    video_part = aiohttp.payload.AsyncIterablePayload(
+        file_chunks(), content_type="video/mp4"
+    )
+    video_part.set_content_disposition("form-data", name="video", filename="auto_to_telugu_dub.mp4")
+    boundary.append_payload(video_part)
+    timeout = aiohttp.ClientTimeout(total=None, connect=120, sock_connect=120, sock_read=1800)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(url, data=boundary) as resp:
+            body = await resp.json(content_type=None)
+            if resp.status >= 400 or not body.get("ok"):
+                raise RuntimeError(f"Telegram video upload failed: {body}")
+    await progress("✅ MP4 uploaded to Telegram.")
+
+
+async def download_source_video(update: Update, media, destination: Path, progress: ProgressCallback, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Use CBGram MTProto/Rust transfer when configured; otherwise Bot API."""
+    if cbgram_client is not None:
+        message_id = update.effective_message.message_id
+        source_message = await cbgram_client.get_messages(
+            update.effective_chat.id, message_id
+        )
+        if not source_message:
+            raise RuntimeError("CBGram could not retrieve the uploaded Telegram message.")
+
+        async def cb_progress(current: int, total: int, *args) -> None:
+            pct = current * 100 / total if total else 0
+            await progress(
+                f"📥 Downloading through CBGram: {pct:.1f}% "
+                f"({current / 1048576:.1f}/{max(total, 1) / 1048576:.1f} MB)"
             )
 
-        state = TransferState(stage="Downloading dubbed audio")
-        await run_blocking_progress(status, state, download_signed_audio, audio_url, audio_path, state)
+        await source_message.download(file_name=str(destination), progress=cb_progress)
+        return
 
-        await status.edit_text(
-            "🎞️ Replacing original audio with the Telugu dub…\n"
-            "Video stream: copy mode (no video re-encoding)."
+    tg_file = await context.bot.get_file(media.file_id)
+    await tg_file.download_to_drive(custom_path=str(destination))
+
+
+async def upload_video_file(chat_id: int, path: Path, caption: str, progress: ProgressCallback, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Upload with CBGram when configured; keep the Bot API streaming fallback."""
+    if cbgram_client is None:
+        await send_video_with_progress(context.bot, chat_id, path, caption, progress)
+        return
+
+    async def cb_progress(current: int, total: int, *args) -> None:
+        pct = current * 100 / total if total else 0
+        await progress(
+            f"📤 Uploading through CBGram: {pct:.1f}% "
+            f"({current / 1048576:.1f}/{max(total, 1) / 1048576:.1f} MB)"
         )
-        await asyncio.to_thread(mux_replacing_audio, source_path, audio_path, output_path)
 
-        output_size = output_path.stat().st_size
-        await status.edit_text(
-            "📤 Uploading final Telugu video to Telegram…\n"
-            f"Output size: {human_bytes(output_size)}"
-        )
-        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
-        caption = (
-            "✅ Telugu dubbing complete\n"
-            f"Model: {DUBBING_MODEL}\n"
-            "Voice handling: ElevenLabs automatic speaker cloning\n"
-            "Video: original video stream copied without re-encoding"
-        )
-        # Telegram cloud Bot API limits apply; large files may need a local Bot API server.
-        with output_path.open("rb") as video:
-            await context.bot.send_video(
-                chat_id=chat_id,
-                video=video,
-                caption=caption,
-                supports_streaming=True,
-                read_timeout=900,
-                write_timeout=900,
-                connect_timeout=60,
-                pool_timeout=60,
-            )
-        await status.edit_text("🔥 Fuck yeah, boss man. Telugu dub delivered.")
-    except Exception as exc:
-        log.exception("Job %s failed", job_id)
-        try:
-            await status.edit_text(f"❌ Processing failed:\n{str(exc)[:3500]}")
-        except Exception:
-            pass
-    finally:
-        shutil.rmtree(job_dir, ignore_errors=True)
+    await cbgram_client.send_video(
+        chat_id=chat_id,
+        video=str(path),
+        caption=caption,
+        supports_streaming=True,
+        progress=cb_progress,
+    )
+    await progress("✅ MP4 uploaded through CBGram MTProto.")
 
 
-# ------------------------------ Handlers ------------------------------
+def authorized(update: Update) -> bool:
+    return not ALLOWED_USER_IDS or bool(
+        update.effective_user and update.effective_user.id in ALLOWED_USER_IDS
+    )
+
+
+def key_admin(update: Update) -> bool:
+    return bool(update.effective_user and KEY_ADMIN_IDS and update.effective_user.id in KEY_ADMIN_IDS)
+
+
+async def progress_editor(message, text: str) -> None:
+    try:
+        await message.edit_text(text[:4000])
+    except Exception:
+        pass
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.effective_message.reply_text(
-        "⚡ ELEVENLABS TELUGU DUB BOT\n\n"
-        "Send a video and it will be dubbed into Telugu using ElevenLabs Dubbing v2.5.\n"
-        "• Source language: automatic detection\n"
-        "• Speakers: automatic voice identity handling\n"
-        "• Output: original video stream + Telugu dubbed audio\n"
-        "• Progress: transfer speed and ETA\n\n"
-        "Send /help for limits and commands."
+    if not authorized(update):
+        return
+    await update.message.reply_text(
+        "🎬 *Automatic → Telugu Video Dubbing Bot*\n\n"
+        "Upload a video in any supported language. The bot detects the source language, transcribes dialogue, "
+        "uses ElevenLabs Dubbing v2.5 for Telugu localization, automatic speaker voice cloning and full-mix preservation. "
+        "The bot returns a dubbed MP4 and subtitles when available.\n\n"
+        "*Automatic features*\n"
+        "• No fixed ELEVENLABS_VOICE_ID\n"
+        "• Meaning-aware Telugu localization; custom joke/punchline rewrites require Enterprise transcript editing or a human-reviewed script\n"
+        "• Original audio is retained as a selectable secondary track\n"
+        "• Voice cloning strength is configurable; exact acoustic identity is not guaranteed\n"
+        "• Live job-stage updates and real upload percentage/speed\n\n"
+        "Commands: /start · /help · /cancel · /addkey or /api · /keys · /removekey",
+        parse_mode="Markdown",
     )
 
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.effective_message.reply_text(
-        "Send a video as a Telegram video or document.\n\n"
-        "Commands:\n/start — start bot\n/help — show help\n\n"
-        "The bot uses ElevenLabs Dubbing v2.5 with target language `te`.\n"
-        "The source language is auto-detected. A voice ID is not required.\n\n"
-        "Note: exact word-for-word mouth synchronization and 100% identical voice "
-        "reproduction cannot be guaranteed. Dubbing v2.5 preserves speaker identity, "
-        "emotion and timing as supported by the service.\n\n"
-        "Telegram cloud file-size limits also apply."
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await start(update, context)
+
+
+async def addkey_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not key_admin(update) or not update.effective_message:
+        if update.effective_message:
+            await update.effective_message.reply_text("Key management disabled. Set KEY_ADMIN_IDS in Render to your Telegram numeric user ID.")
+        return
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await update.effective_message.reply_text("Send API keys only in a private chat with this bot.")
+        return
+    # Delete the incoming message quickly so the API key is not left in chat history.
+    key_parts = list(context.args)
+    if len(key_parts) >= 2 and key_parts[0].lower() == "eleven" and key_parts[1].lower() in {"lab", "labs", "elevenlabs"}:
+        key_parts = key_parts[2:]
+    elif key_parts and key_parts[0].lower() in {"eleven", "elevenlabs", "lab"}:
+        key_parts = key_parts[1:]
+    supplied = " ".join(key_parts).strip()
+    try:
+        await update.effective_message.delete()
+    except Exception:
+        pass
+    if not supplied or len(supplied) < 20:
+        await context.bot.send_message(update.effective_chat.id, "Usage: /addkey YOUR_ELEVENLABS_API_KEY (send only in a private chat).")
+        return
+    try:
+        subscription = await fetch_subscription(supplied)
+        used, limit_value, remaining, tier = quota_values(subscription)
+        if remaining <= 0:
+            await context.bot.send_message(update.effective_chat.id, "That account reports zero remaining quota; key was not stored.")
+            return
+        key_id = KEY_POOL.add(supplied, subscription)
+        await context.bot.send_message(update.effective_chat.id,
+            f"✅ ElevenLabs key stored encrypted on VPS. ID: {key_id} · Tier: {tier} · Used: {used:,}/{limit_value:,} · Remaining reported quota: {remaining:,}")
+    except Exception as exc:
+        await context.bot.send_message(update.effective_chat.id, f"❌ Key validation failed: {str(exc)[:700]}")
+
+
+async def keys_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not key_admin(update):
+        return
+    rows = await refresh_key_pool()
+    if not rows:
+        await update.message.reply_text("No active ElevenLabs keys. Add one with /addkey YOUR_API_KEY.")
+        return
+    lines = [f"{r['id']}. {r.get('tier','unknown')} · reported remaining quota {int(r.get('remaining',0)):,}" for r in rows]
+    await update.message.reply_text("🔐 Stored ElevenLabs keys (keys on the same account share quota)\n" + "\n".join(lines))
+
+
+async def removekey_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not key_admin(update):
+        return
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /removekey KEY_ID")
+        return
+    removed = KEY_POOL.remove(int(context.args[0]))
+    await update.message.reply_text("🗑️ Key removed from encrypted VPS storage." if removed else "Key ID not found.")
+
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not authorized(update):
+        return
+    task = context.user_data.get("job_task")
+    if task and not task.done():
+        task.cancel()
+        await update.message.reply_text("🛑 Cancellation requested.")
+    else:
+        await update.message.reply_text("There is no active job.")
+
+
+async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not authorized(update):
+        await update.message.reply_text("You are not authorized to use this bot.")
+        return
+    existing = context.user_data.get("job_task")
+    if existing and not existing.done():
+        await update.message.reply_text("You already have a video processing. Use /cancel first.")
+        return
+
+    message = update.message
+    media = message.video or (
+        message.document if message.document and
+        (message.document.mime_type or "").startswith("video/") else None
     )
-
-
-async def media_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = update.effective_message
-    media = message.video or message.document
     if not media:
+        await message.reply_text("Please upload a video file (MP4 recommended).")
         return
-
-    filename = (
-        getattr(media, "file_name", None)
-        or (f"telegram_{media.file_unique_id}.mp4" if message.video else "uploaded_video.bin")
+    size = media.file_size or 0
+    if size > MAX_VIDEO_MB * 1024 * 1024:
+        await message.reply_text(f"File exceeds configured limit: {MAX_VIDEO_MB} MB.")
+        return
+    status = await message.reply_text("📥 Video received. Starting dubbing job…")
+    task = context.application.create_task(
+        run_job(update, context, media, status),
+        update=update,
+        name=f"dub-job-{update.effective_user.id if update.effective_user else 'unknown'}",
     )
-    mime = getattr(media, "mime_type", None) or ""
-    if message.document and not (mime.startswith("video/") or filename.lower().endswith(
-        (".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".mpeg", ".mpg")
-    )):
-        await message.reply_text("Send a video file (MP4, MKV, MOV, WebM, AVI, or M4V).")
-        return
+    context.user_data["job_task"] = task
 
-    semaphore: asyncio.Semaphore = context.application.bot_data["job_semaphore"]
-    if semaphore.locked():
-        await message.reply_text("⏳ Another dubbing job is running. Try again shortly.")
-        return
 
-    async with semaphore:
-        await process_video(
-            update,
+async def run_job(update: Update, context: ContextTypes.DEFAULT_TYPE, media, status) -> None:
+    async with JOB_SEMAPHORE:
+        await _run_job_inner(update, context, media, status)
+
+
+async def _run_job_inner(update: Update, context: ContextTypes.DEFAULT_TYPE, media, status) -> None:
+    work = Path(tempfile.mkdtemp(prefix="job_", dir=TEMP_ROOT))
+    last = {"text": "", "time": 0.0}
+
+    async def progress(text: str) -> None:
+        now = time.monotonic()
+        if text == last["text"] or now - last["time"] < 1.2:
+            return
+        last["text"], last["time"] = text, now
+        await progress_editor(status, text)
+
+    try:
+        await progress("📥 Downloading video from Telegram…")
+        original_name = getattr(media, "file_name", None) or "source_video.mp4"
+        extension = Path(original_name).suffix.lower()
+        if not extension or len(extension) > 10:
+            extension = ".mp4"
+        source = work / f"source_video{extension}"
+        await download_source_video(update, media, source, progress, context)
+        if source.stat().st_size > MAX_VIDEO_MB * 1024 * 1024:
+            raise RuntimeError("Downloaded video exceeds configured size limit.")
+
+        output, subtitles, metadata = await process_video(source, work, progress)
+        # Refresh the selected account after the job; zero-quota keys are deleted from the vault.
+        try:
+            active = ACTIVE_API_KEY.get()
+            if active:
+                sub = await fetch_subscription(active)
+                for row in KEY_POOL.rows(include_zero=True):
+                    if row.get("api_key") == active:
+                        KEY_POOL.update_quota(row["id"], sub)
+                        break
+        except Exception as quota_exc:
+            log.warning("Post-job quota refresh failed: %s", quota_exc)
+        output_mb = output.stat().st_size / 1048576
+        if output_mb > TELEGRAM_UPLOAD_LIMIT_MB:
+            raise RuntimeError(
+                f"Rendered MP4 is {output_mb:.0f} MB, above configured Telegram upload "
+                f"limit ({TELEGRAM_UPLOAD_LIMIT_MB} MB)."
+            )
+        warnings = metadata.get("warnings") or []
+        await upload_video_file(
+            update.effective_chat.id,
+            output,
+            f"✅ {metadata.get('source_language', 'Source')} → Telugu · automatic speaker voice cloning · original mix retained",
+            progress,
             context,
-            media.file_id,
-            filename,
-            getattr(media, "file_size", None),
         )
+        if subtitles and subtitles.exists():
+            if cbgram_client is not None:
+                await cbgram_client.send_document(
+                    chat_id=update.effective_chat.id,
+                    document=str(subtitles),
+                    file_name="telugu_subtitles" + subtitles.suffix,
+                    caption="Telugu subtitles",
+                )
+            else:
+                with subtitles.open("rb") as handle:
+                    await context.bot.send_document(
+                        chat_id=update.effective_chat.id,
+                        document=handle,
+                        filename="telugu_subtitles" + subtitles.suffix,
+                        caption="Telugu subtitles",
+                    )
+        finish = (f"🎉 Completed! Source: {metadata.get('source_language', 'auto-detected')} → Telugu.\n"
+                   f"Translation: ElevenLabs native localization (custom line editing requires Enterprise API).\n"
+                   "Automatic speaker voice matching: enabled by Dubbing v2.5.\n"
+                   f"Original audio track preserved: {'Yes' if metadata.get('original_audio_preserved') else 'No source audio track'}.\n"
+                   "Your dubbed MP4 has been sent.")
+        if warnings:
+            warning_text = "; ".join(
+                str(w.get("message") or w.get("type") or w) for w in warnings[:3]
+            )
+            finish += f"\n⚠️ Dubbing notes: {warning_text[:1200]}"
+        await progress_editor(status, finish)
+    except asyncio.CancelledError:
+        await progress_editor(status, "🛑 Job cancelled. Temporary files will be removed.")
+        raise
+    except Exception as exc:
+        log.exception("Video dubbing job failed")
+        await progress_editor(status, f"❌ Processing failed:\n{str(exc)[:3000]}")
+    finally:
+        context.user_data.pop("job_task", None)
+        shutil.rmtree(work, ignore_errors=True)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    log.error("Unhandled Telegram error: %s", context.error, exc_info=context.error)
+    log.error("Unhandled bot error", exc_info=context.error)
 
 
 def main() -> None:
-    app = Application.builder().token(BOT_TOKEN).concurrent_updates(False).build()
-    app.bot_data["job_semaphore"] = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(MessageHandler(filters.VIDEO | filters.Document.ALL, media_handler))
-    app.add_error_handler(error_handler)
+    if BOT_MODE not in {"polling", "webhook"}:
+        raise RuntimeError("BOT_MODE must be 'polling' or 'webhook'.")
+    if BOT_MODE == "webhook":
+        if not WEBHOOK_URL:
+            raise RuntimeError("WEBHOOK_URL is required when BOT_MODE=webhook (example: https://your-service.onrender.com).")
+        if not WEBHOOK_SECRET_TOKEN:
+            raise RuntimeError("WEBHOOK_SECRET_TOKEN is required when BOT_MODE=webhook; set a random 32+ character value.")
+        if not WEBHOOK_PATH:
+            raise RuntimeError("WEBHOOK_PATH cannot be empty.")
 
-    log.info("Starting Axiom ElevenLabs Dubbing v2.5 bot (single polling instance).")
-    app.run_polling(
-        drop_pending_updates=False,
-        allowed_updates=Update.ALL_TYPES,
-        close_loop=True,
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(True)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
     )
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CommandHandler("addkey", addkey_cmd))
+    app.add_handler(CommandHandler("api", addkey_cmd))
+    app.add_handler(CommandHandler("keys", keys_cmd))
+    app.add_handler(CommandHandler("removekey", removekey_cmd))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, video_handler))
+    app.add_error_handler(error_handler)
+    log.info(
+        "Auto-language -> Telugu Dubbing bot starting | build=%s | model=%s | target=%s | mode=%s | max_jobs=%s | cbgram=%s | aiohttp=%s | stored_keys=%s",
+        BUILD_VERSION, DUBBING_MODEL, TARGET_LANGUAGE, BOT_MODE, MAX_CONCURRENT_JOBS, CBGRAM_ENABLED, aiohttp.__version__, len(KEY_POOL.rows()),
+    )
+
+    if BOT_MODE == "webhook":
+        # Render Web Service: webhook delivery avoids competing getUpdates pollers.
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=PORT,
+            url_path=WEBHOOK_PATH,
+            max_connections=20,
+            webhook_url=f"{WEBHOOK_URL}/{WEBHOOK_PATH}",
+            secret_token=WEBHOOK_SECRET_TOKEN,
+            allowed_updates=Update.ALL_TYPES,
+            drop_pending_updates=False,
+        )
+    else:
+        # Polling must run in exactly one process/service for this bot token.
+        try:
+            app.run_polling(
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=False,
+                bootstrap_retries=0,
+            )
+        except Conflict as exc:
+            log.critical(
+                "Telegram polling conflict: another process/service is already calling getUpdates "
+                "with this bot token. Stop the old Render service, local bot process, or duplicate "
+                "deployment. Keep exactly one polling instance, or switch Render to BOT_MODE=webhook."
+            )
+            raise SystemExit(2) from exc
+        except TelegramError:
+            log.exception("Telegram bot stopped because of a Telegram API error.")
+            raise
 
 
 if __name__ == "__main__":
